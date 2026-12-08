@@ -43,6 +43,12 @@ function validateBody<TSchema extends z.ZodTypeAny>(schema: TSchema, body: unkno
   return parsed.data as z.infer<TSchema>;
 }
 
+function parseLimit(raw: unknown, fallback: number, max: number): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(1, Math.trunc(num)));
+}
+
 function parseJson<T>(raw: string | null, fallback: T): T {
   if (!raw) return fallback;
   try {
@@ -1058,7 +1064,7 @@ export function createApiRouter(
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
       const agentName = typeof req.query.agentName === 'string' ? req.query.agentName : undefined;
-      const limit = Math.min(200, Math.max(1, Number(req.query.limit ?? 50)));
+      const limit = parseLimit(req.query.limit, 50, 200);
 
       const rows = (
         agentName
@@ -1103,7 +1109,7 @@ export function createApiRouter(
         db,
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
-      const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 20)));
+      const limit = parseLimit(req.query.limit, 20, 100);
       const rows = db
         .prepare('SELECT * FROM action_plans WHERE simulation_id = ? ORDER BY created_at DESC LIMIT ?')
         .all(simId, limit) as Array<Record<string, unknown>>;
@@ -1177,7 +1183,7 @@ export function createApiRouter(
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
       const level = typeof req.query.level === 'string' ? req.query.level : undefined;
-      const limit = Math.min(200, Math.max(1, Number(req.query.limit ?? 50)));
+      const limit = parseLimit(req.query.limit, 50, 200);
 
       const rows = (
         level

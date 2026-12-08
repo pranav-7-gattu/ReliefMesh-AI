@@ -85,7 +85,7 @@ export function App() {
           )}
 
           {dashboard && (
-            <>
+            <div key={dashboard.simulation.id} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
               {activePage === 'command' && (
                 <CommandCentrePage
                   dashboard={dashboard}
@@ -249,13 +249,14 @@ export function App() {
                   }}
                 />
               )}
-            </>
+            </div>
           )}
         </main>
       </div>
 
       {dashboard && (
         <SosModal
+          key={`sos-${dashboard.simulation.id}`}
           open={sosOpen}
           sectors={dashboard.sectors}
           busy={busyAction !== null}

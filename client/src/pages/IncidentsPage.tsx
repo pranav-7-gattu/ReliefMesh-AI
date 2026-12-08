@@ -331,6 +331,12 @@ export function IncidentsPage({
             </label>
           </div>
 
+          {vulnerableAffected > peopleAffected && (
+            <div style={{ color: 'var(--red)', fontSize: '0.78rem' }}>
+              Vulnerable population cannot exceed total people affected.
+            </div>
+          )}
+
           <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
             <button type="submit" className="btn btn-danger" disabled={busyAction !== null || !canCreate}>
               {busyAction === 'create-incident' ? 'Submitting...' : 'Create SOS Incident'}

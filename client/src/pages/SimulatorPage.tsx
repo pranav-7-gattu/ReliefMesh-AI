@@ -231,7 +231,7 @@ export function SimulatorPage({
                 className="input"
                 style={{ width: '72px', marginLeft: '0.45rem', display: 'inline-block' }}
                 value={stressCount}
-                onChange={(e) => setStressCount(Number(e.target.value))}
+                onChange={(e) => setStressCount(Math.min(6, Math.max(1, Number(e.target.value) || 1)))}
               />
             </label>
             <button

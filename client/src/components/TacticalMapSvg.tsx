@@ -431,7 +431,16 @@ export function TacticalMapSvg({ dashboard, initialLayers }: TacticalMapSvgProps
                 <g
                   key={sh.id}
                   transform={`translate(${sh.posX}, ${sh.posY})`}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Shelter ${sh.name}`}
                   onClick={() => setSelection({ kind: 'shelter', item: sh })}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelection({ kind: 'shelter', item: sh });
+                    }
+                  }}
                   style={{ cursor: 'pointer' }}
                 >
                   <polygon points="0,-11 11,-2 8,10 -8,10 -11,-2" fill="#0f1724" stroke={color} strokeWidth="1.8" />
@@ -459,7 +468,16 @@ export function TacticalMapSvg({ dashboard, initialLayers }: TacticalMapSvgProps
                 <g
                   key={inc.id}
                   transform={`translate(${inc.posX}, ${inc.posY})`}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Incident ${inc.severity} ${inc.title}`}
                   onClick={() => setSelection({ kind: 'incident', item: inc })}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelection({ kind: 'incident', item: inc });
+                    }
+                  }}
                   style={{ cursor: 'pointer' }}
                 >
                   <polygon
@@ -490,7 +508,16 @@ export function TacticalMapSvg({ dashboard, initialLayers }: TacticalMapSvgProps
               return (
                 <g
                   key={veh.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Vehicle ${veh.callsign} ${veh.unitType}`}
                   onClick={() => setSelection({ kind: 'vehicle', item: veh })}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelection({ kind: 'vehicle', item: veh });
+                    }
+                  }}
                   style={{ cursor: 'pointer' }}
                 >
                   <VehicleSymbolSvg unitType={veh.unitType} x={veh.posX} y={veh.posY} color={color} />
