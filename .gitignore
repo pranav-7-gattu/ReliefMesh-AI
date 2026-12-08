@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+.npm/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Local SQLite database & WAL/SHM journals
+server/data/*.sqlite
+server/data/*.sqlite-wal
+server/data/*.sqlite-shm
+*.db
+*.sqlite*
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# Logs & caches
+*.log
+npm-debug.log*
+.vite/
+coverage/
+.DS_Store
+Thumbs.db
