@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { SqlDatabase } from '../db/database.js';
 import { randomUUID } from 'node:crypto';
 import type { RoutePath, SupplyAllocation } from '@reliefmesh/shared';
 
@@ -31,17 +31,17 @@ export interface RejectionResult {
  * Human Approval Gate: converts a `pending_approval` AI proposal into an active `dispatch`
  * after re-validating live vehicle availability, road non-blocked status, and depot stock.
  */
-export function approveDispatchProposal(
-  db: DatabaseSync,
+export async function approveDispatchProposal(
+  db: SqlDatabase,
   proposalId: string,
   reviewedBy = 'human_dispatcher'
-): ApprovalResult {
+): Promise<ApprovalResult> {
   const nowIso = new Date().toISOString();
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    const proposal = db
-      .prepare('SELECT * FROM dispatch_proposals WHERE id = ?')
+  const result = await db.transaction(async (): Promise<ApprovalResult | ApprovalGateError> => {
+    const lockSuffix = db.engine === 'postgres' ? ' FOR UPDATE' : '';
+    const proposal = await db
+      .prepare(`SELECT * FROM dispatch_proposals WHERE id = ?${lockSuffix}`)
       .get(proposalId) as Record<string, unknown> | undefined;
 
     if (!proposal) {
@@ -59,25 +59,25 @@ export function approveDispatchProposal(
     const vehicleId = String(proposal.vehicle_id);
     const shelterId = proposal.shelter_id ? String(proposal.shelter_id) : null;
 
-    const vehicle = db
-      .prepare('SELECT id, callsign, status FROM vehicles WHERE id = ?')
+    const vehicle = await db
+      .prepare(`SELECT id, callsign, status FROM vehicles WHERE id = ?${lockSuffix}`)
       .get(vehicleId) as { id: string; callsign: string; status: string } | undefined;
 
     if (!vehicle || vehicle.status !== 'available') {
-      db.prepare("UPDATE dispatch_proposals SET status = 'expired' WHERE id = ?").run(proposalId);
-      throw new ApprovalGateError(
+      await db.prepare("UPDATE dispatch_proposals SET status = 'expired' WHERE id = ?").run(proposalId);
+      return new ApprovalGateError(
         'RESOURCE_UNAVAILABLE',
         `Vehicle "${vehicle?.callsign ?? vehicleId}" is no longer available; proposal expired.`
       );
     }
 
-    const incident = db
-      .prepare('SELECT id, status FROM incidents WHERE id = ?')
+    const incident = await db
+      .prepare(`SELECT id, status FROM incidents WHERE id = ?${lockSuffix}`)
       .get(incidentId) as { id: string; status: string } | undefined;
 
-    if (!incident || incident.status === 'resolved' || incident.status === 'dispatched') {
-      db.prepare("UPDATE dispatch_proposals SET status = 'expired' WHERE id = ?").run(proposalId);
-      throw new ApprovalGateError(
+    if (!incident || incident.status === 'resolved' || incident.status === 'dispatched' || incident.status === 'in_progress') {
+      await db.prepare("UPDATE dispatch_proposals SET status = 'expired' WHERE id = ?").run(proposalId);
+      return new ApprovalGateError(
         'RESOURCE_UNAVAILABLE',
         `Incident "${incidentId}" is already "${incident?.status ?? 'missing'}".`
       );
@@ -88,47 +88,10 @@ export function approveDispatchProposal(
       .map((s) => s.roadSegmentId)
       .filter((id): id is string => id !== null);
 
-    if (roadIds.length > 0) {
-      const blockedCheck = db
-        .prepare(
-          `SELECT id, name FROM road_segments WHERE id IN (${roadIds.map(() => '?').join(',')}) AND condition = 'blocked'`
-        )
-        .get(...roadIds) as { id: string; name: string } | undefined;
-
-      if (blockedCheck) {
-        db.prepare("UPDATE dispatch_proposals SET status = 'expired' WHERE id = ?").run(proposalId);
-        throw new ApprovalGateError(
-          'ROUTE_BLOCKED',
-          `Road "${blockedCheck.name}" became blocked before approval; proposal expired.`
-        );
-      }
-    }
-
-    if (shelterId) {
-      const shelter = db
-        .prepare('SELECT id, name, status, capacity_total, occupancy_current FROM shelters WHERE id = ?')
-        .get(shelterId) as
-        | { id: string; name: string; status: string; capacity_total: number; occupancy_current: number }
-        | undefined;
-
-      if (
-        !shelter ||
-        shelter.status === 'full' ||
-        shelter.status === 'offline' ||
-        shelter.occupancy_current >= shelter.capacity_total
-      ) {
-        db.prepare("UPDATE dispatch_proposals SET status = 'expired' WHERE id = ?").run(proposalId);
-        throw new ApprovalGateError(
-          'RESOURCE_UNAVAILABLE',
-          `Shelter "${shelter?.name ?? shelterId}" is full or offline; proposal expired.`
-        );
-      }
-    }
-
     if (proposal.supply_allocation_json) {
       const alloc = JSON.parse(String(proposal.supply_allocation_json)) as SupplyAllocation;
-      const depot = db
-        .prepare('SELECT * FROM supply_depots WHERE id = ?')
+      const depot = await db
+        .prepare(`SELECT * FROM supply_depots WHERE id = ?${lockSuffix}`)
         .get(alloc.depotId) as Record<string, unknown> | undefined;
 
       if (
@@ -144,7 +107,7 @@ export function approveDispatchProposal(
         );
       }
 
-      db.prepare(`
+      await db.prepare(`
         UPDATE supply_depots
         SET food_units = food_units - ?,
             water_units = water_units - ?,
@@ -155,15 +118,53 @@ export function approveDispatchProposal(
       `).run(alloc.foodUnits, alloc.waterUnits, alloc.medicalKits, alloc.generatorUnits, nowIso, alloc.depotId);
     }
 
+    if (shelterId) {
+      const shelter = await db
+        .prepare(`SELECT id, name, status, capacity_total, occupancy_current FROM shelters WHERE id = ?${lockSuffix}`)
+        .get(shelterId) as
+        | { id: string; name: string; status: string; capacity_total: number; occupancy_current: number }
+        | undefined;
+
+      if (
+        !shelter ||
+        shelter.status === 'full' ||
+        shelter.status === 'offline' ||
+        shelter.occupancy_current >= shelter.capacity_total
+      ) {
+        await db.prepare("UPDATE dispatch_proposals SET status = 'expired' WHERE id = ?").run(proposalId);
+        return new ApprovalGateError(
+          'RESOURCE_UNAVAILABLE',
+          `Shelter "${shelter?.name ?? shelterId}" is full or offline; proposal expired.`
+        );
+      }
+    }
+
+    if (roadIds.length > 0) {
+      const blockedRoads = await db
+        .prepare(
+          `SELECT id, name, condition FROM road_segments WHERE id IN (${roadIds.map(() => '?').join(',')}) ORDER BY id${lockSuffix}`
+        )
+        .all(...roadIds) as Array<{ id: string; name: string; condition: string }>;
+      const blockedCheck = blockedRoads.find((road) => road.condition === 'blocked');
+
+      if (blockedCheck) {
+        await db.prepare("UPDATE dispatch_proposals SET status = 'expired' WHERE id = ?").run(proposalId);
+        return new ApprovalGateError(
+          'ROUTE_BLOCKED',
+          `Road "${blockedCheck.name}" became blocked before approval; proposal expired.`
+        );
+      }
+    }
+
     const dispatchId = `dsp-${Date.now()}-${randomUUID().slice(0, 6)}`;
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE dispatch_proposals
       SET status = 'approved', reviewed_by = ?, reviewed_at = ?
       WHERE id = ?
     `).run(reviewedBy, nowIso, proposalId);
 
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO dispatches (
         id, simulation_id, proposal_id, incident_id, vehicle_id, shelter_id,
         route_json, eta_min, route_risk_score, status, approved_by, created_at
@@ -182,17 +183,17 @@ export function approveDispatchProposal(
       nowIso
     );
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE vehicles
       SET status = 'en_route', assigned_incident_id = ?, route_json = ?, updated_at = ?
       WHERE id = ?
     `).run(incidentId, JSON.stringify(selectedRoute), nowIso, vehicleId);
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE incidents SET status = 'dispatched', updated_at = ? WHERE id = ?
     `).run(nowIso, incidentId);
 
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO event_logs (id, simulation_id, level, category, message, metadata_json, is_simulated, created_at)
       VALUES (?, ?, 'info', 'human_approval', ?, ?, 1, ?)
     `).run(
@@ -203,7 +204,6 @@ export function approveDispatchProposal(
       nowIso
     );
 
-    db.exec('COMMIT;');
     return {
       proposalId,
       dispatchId,
@@ -211,29 +211,23 @@ export function approveDispatchProposal(
       incidentId,
       status: 'approved',
     };
-  } catch (error) {
-    // Rollback only if transaction is still active
-    try {
-      db.exec('ROLLBACK;');
-    } catch {
-      // ignore if already rolled back
-    }
-    throw error;
-  }
+  });
+  if (result instanceof ApprovalGateError) throw result;
+  return result;
 }
 
-export function rejectDispatchProposal(
-  db: DatabaseSync,
+export async function rejectDispatchProposal(
+  db: SqlDatabase,
   proposalId: string,
   reviewedBy = 'human_dispatcher',
   rejectionReason = 'Rejected by human dispatcher'
-): RejectionResult {
+): Promise<RejectionResult> {
   const nowIso = new Date().toISOString();
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    const proposal = db
-      .prepare('SELECT id, simulation_id, incident_id, vehicle_id, status FROM dispatch_proposals WHERE id = ?')
+  return db.transaction(async () => {
+    const lockSuffix = db.engine === 'postgres' ? ' FOR UPDATE' : '';
+    const proposal = await db
+      .prepare(`SELECT id, simulation_id, incident_id, vehicle_id, status FROM dispatch_proposals WHERE id = ?${lockSuffix}`)
       .get(proposalId) as
       | { id: string; simulation_id: string; incident_id: string; vehicle_id: string; status: string }
       | undefined;
@@ -248,20 +242,22 @@ export function rejectDispatchProposal(
       );
     }
 
-    db.prepare(`
+    await db.prepare(`SELECT id FROM incidents WHERE id = ?${lockSuffix}`).get(proposal.incident_id);
+
+    await db.prepare(`
       UPDATE dispatch_proposals
       SET status = 'rejected', rejection_reason = ?, reviewed_by = ?, reviewed_at = ?
       WHERE id = ?
     `).run(rejectionReason, reviewedBy, nowIso, proposalId);
 
-    const remainingPending = db
+    const remainingPending = await db
       .prepare(
         "SELECT COUNT(*) AS count FROM dispatch_proposals WHERE incident_id = ? AND status = 'pending_approval'"
       )
       .get(proposal.incident_id) as { count: number };
 
     if (Number(remainingPending.count) === 0) {
-      db.prepare(`
+      await db.prepare(`
         UPDATE incidents
         SET status = CASE WHEN status = 'proposed' THEN 'triaged' ELSE status END,
             updated_at = ?
@@ -269,7 +265,7 @@ export function rejectDispatchProposal(
       `).run(nowIso, proposal.incident_id);
     }
 
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO event_logs (id, simulation_id, level, category, message, metadata_json, is_simulated, created_at)
       VALUES (?, ?, 'warn', 'human_approval', ?, ?, 1, ?)
     `).run(
@@ -280,19 +276,11 @@ export function rejectDispatchProposal(
       nowIso
     );
 
-    db.exec('COMMIT;');
     return {
       proposalId,
       incidentId: proposal.incident_id,
       status: 'rejected',
       rejectionReason,
     };
-  } catch (error) {
-    try {
-      db.exec('ROLLBACK;');
-    } catch {
-      // ignore
-    }
-    throw error;
-  }
+  });
 }

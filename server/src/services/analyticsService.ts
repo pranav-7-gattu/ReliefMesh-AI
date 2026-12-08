@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { SqlDatabase } from '../db/database.js';
 import { randomUUID } from 'node:crypto';
 import type { AnalyticsComparisonResponse, ComparisonMetricSet } from '@reliefmesh/shared';
 
@@ -7,31 +7,31 @@ function round2(val: number): number {
 }
 
 /**
- * Computes live metrics strictly from actual SQLite operational records.
+ * Computes live metrics strictly from persisted operational records.
  * Never fabricates improvements — deltas reflect true simulation state vs captured baseline.
  */
-export function computeCurrentMetrics(db: DatabaseSync, simulationId: string): ComparisonMetricSet {
-  const incidents = db
+export async function computeCurrentMetrics(db: SqlDatabase, simulationId: string): Promise<ComparisonMetricSet> {
+  const incidents = await db
     .prepare('SELECT status, people_affected, vulnerable_affected FROM incidents WHERE simulation_id = ?')
     .all(simulationId) as Array<{ status: string; people_affected: number; vulnerable_affected: number }>;
 
-  const dispatches = db
+  const dispatches = await db
     .prepare('SELECT status, eta_min, route_risk_score FROM dispatches WHERE simulation_id = ?')
     .all(simulationId) as Array<{ status: string; eta_min: number; route_risk_score: number }>;
 
   const expiredProposalsCount = Number(
     (
-      db
+      await db
         .prepare("SELECT COUNT(*) AS count FROM dispatch_proposals WHERE simulation_id = ? AND status = 'expired'")
         .get(simulationId) as { count: number }
     ).count
   );
 
-  const vehicles = db
+  const vehicles = await db
     .prepare('SELECT status FROM vehicles WHERE simulation_id = ?')
     .all(simulationId) as Array<{ status: string }>;
 
-  const shelters = db
+  const shelters = await db
     .prepare('SELECT capacity_total, occupancy_current FROM shelters WHERE simulation_id = ?')
     .all(simulationId) as Array<{ capacity_total: number; occupancy_current: number }>;
 
@@ -65,7 +65,7 @@ export function computeCurrentMetrics(db: DatabaseSync, simulationId: string): C
           activeOrDoneDispatches.reduce((sum, d) => sum + Number(d.eta_min), 0) /
             activeOrDoneDispatches.length
         )
-      : 0;
+      : null;
 
   const avgRouteRisk =
     activeOrDoneDispatches.length > 0
@@ -73,7 +73,7 @@ export function computeCurrentMetrics(db: DatabaseSync, simulationId: string): C
           activeOrDoneDispatches.reduce((sum, d) => sum + Number(d.route_risk_score), 0) /
             activeOrDoneDispatches.length
         )
-      : 0;
+      : null;
 
   const totalVehicles = vehicles.length;
   const deployedVehicles = vehicles.filter((v) => v.status !== 'available' && v.status !== 'maintenance').length;
@@ -104,10 +104,14 @@ export function computeCurrentMetrics(db: DatabaseSync, simulationId: string): C
   };
 }
 
-export function saveAfterSnapshot(db: DatabaseSync, simulationId: string, tickCount: number): ComparisonMetricSet {
-  const current = computeCurrentMetrics(db, simulationId);
+export async function saveAfterSnapshot(db: SqlDatabase, simulationId: string, tickCount: number): Promise<ComparisonMetricSet> {
+  return db.transaction(async () => {
+    if (db.engine === 'postgres') {
+      await db.prepare('SELECT pg_advisory_xact_lock(hashtext(?))').get(`reliefmesh_after_snapshot:${simulationId}`);
+    }
+  const current = await computeCurrentMetrics(db, simulationId);
 
-  const incidents = db
+  const incidents = await db
     .prepare('SELECT vulnerable_affected, status FROM incidents WHERE simulation_id = ?')
     .all(simulationId) as Array<{ vulnerable_affected: number; status: string }>;
   const totalVuln = incidents.reduce((s, i) => s + Number(i.vulnerable_affected), 0);
@@ -116,12 +120,12 @@ export function saveAfterSnapshot(db: DatabaseSync, simulationId: string, tickCo
   const totalDispatches = current.successfulDeliveries + current.failedOrDelayedDeliveries;
   const onTimePct = totalDispatches > 0 ? round2((current.successfulDeliveries / totalDispatches) * 100) : 0;
 
-  const existing = db
+  const existing = await db
     .prepare("SELECT id FROM intervention_snapshots WHERE simulation_id = ? AND snapshot_type = 'after_current' LIMIT 1")
     .get(simulationId) as { id: string } | undefined;
 
   if (existing) {
-    db.prepare(`
+    await db.prepare(`
       UPDATE intervention_snapshots
       SET tick_count = ?,
           avg_eta_min = ?,
@@ -135,17 +139,17 @@ export function saveAfterSnapshot(db: DatabaseSync, simulationId: string, tickCo
       WHERE id = ?
     `).run(
       tickCount,
-      current.avgResponseTimeMin,
+      current.avgResponseTimeMin ?? 0,
       onTimePct,
       current.resourceUtilizationPct,
       current.successfulDeliveries,
       current.incidentCoveragePct,
       vulnReachedPct,
-      current.avgRouteRisk,
+      current.avgRouteRisk ?? 0,
       existing.id
     );
   } else {
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO intervention_snapshots (
         id, simulation_id, snapshot_type, tick_count,
         avg_eta_min, on_time_pct, supply_utilization_pct, supplies_delivered,
@@ -155,24 +159,25 @@ export function saveAfterSnapshot(db: DatabaseSync, simulationId: string, tickCo
       `snap-after-${randomUUID().slice(0, 8)}`,
       simulationId,
       tickCount,
-      current.avgResponseTimeMin,
+      current.avgResponseTimeMin ?? 0,
       onTimePct,
       current.resourceUtilizationPct,
       current.successfulDeliveries,
       current.incidentCoveragePct,
       vulnReachedPct,
-      current.avgRouteRisk
+      current.avgRouteRisk ?? 0
     );
   }
 
-  return current;
+    return current;
+  });
 }
 
-export function getAnalyticsComparison(
-  db: DatabaseSync,
+export async function getAnalyticsComparison(
+  db: SqlDatabase,
   simulationId: string
-): AnalyticsComparisonResponse {
-  const sim = db
+): Promise<AnalyticsComparisonResponse> {
+  const sim = await db
     .prepare('SELECT id, tick_count FROM simulations WHERE id = ?')
     .get(simulationId) as { id: string; tick_count: number } | undefined;
 
@@ -180,16 +185,16 @@ export function getAnalyticsComparison(
     throw new Error(`Simulation "${simulationId}" not found.`);
   }
 
-  const baselineRow = db
+  const baselineRow = await db
     .prepare(
       "SELECT * FROM intervention_snapshots WHERE simulation_id = ? AND snapshot_type = 'before_baseline' LIMIT 1"
     )
     .get(simulationId) as Record<string, unknown> | undefined;
 
   const totalIncidents = Number(
-    (db.prepare('SELECT COUNT(*) AS count FROM incidents WHERE simulation_id = ?').get(simulationId) as { count: number }).count
+    (await db.prepare('SELECT COUNT(*) AS count FROM incidents WHERE simulation_id = ?').get(simulationId) as { count: number | string }).count
   );
-  const shelters = db
+  const shelters = await db
     .prepare('SELECT capacity_total, occupancy_current FROM shelters WHERE simulation_id = ?')
     .all(simulationId) as Array<{ capacity_total: number; occupancy_current: number }>;
   const totalCap = shelters.reduce((s, sh) => s + Number(sh.capacity_total), 0);
@@ -217,7 +222,7 @@ export function getAnalyticsComparison(
     avgRouteRisk: baselineRow ? Number(baselineRow.avg_route_risk) : 0,
   };
 
-  const afterCurrent = computeCurrentMetrics(db, simulationId);
+  const afterCurrent = await computeCurrentMetrics(db, simulationId);
 
   return {
     simulationId,
@@ -226,7 +231,10 @@ export function getAnalyticsComparison(
     beforeBaseline,
     afterCurrent,
     deltas: {
-      avgResponseTimeMin: round2(afterCurrent.avgResponseTimeMin - beforeBaseline.avgResponseTimeMin),
+      avgResponseTimeMin:
+        afterCurrent.avgResponseTimeMin === null
+          ? null
+          : round2(afterCurrent.avgResponseTimeMin - (beforeBaseline.avgResponseTimeMin ?? 0)),
       incidentsResolved: afterCurrent.incidentsResolved - beforeBaseline.incidentsResolved,
       pendingIncidents: afterCurrent.pendingIncidents - beforeBaseline.pendingIncidents,
       populationServed: afterCurrent.populationServed - beforeBaseline.populationServed,
@@ -244,7 +252,10 @@ export function getAnalyticsComparison(
       incidentCoveragePct: round2(
         afterCurrent.incidentCoveragePct - beforeBaseline.incidentCoveragePct
       ),
-      avgRouteRisk: round2(afterCurrent.avgRouteRisk - beforeBaseline.avgRouteRisk),
+      avgRouteRisk:
+        afterCurrent.avgRouteRisk === null
+          ? null
+          : round2(afterCurrent.avgRouteRisk - (beforeBaseline.avgRouteRisk ?? 0)),
     },
     metricExplanations: {
       avgResponseTimeMin:
@@ -258,7 +269,7 @@ export function getAnalyticsComparison(
       vulnerablePopulationServed:
         'Sum of vulnerable_affected (elderly, pediatric, medical-dependent) across covered incidents.',
       successfulDeliveries:
-        'Count of dispatches reaching status "completed" in SQLite.',
+        'Count of dispatches reaching status "completed".',
       failedOrDelayedDeliveries:
         'Count of cancelled dispatches, high-risk routes (>= 0.65), and expired stale proposals.',
       resourceUtilizationPct:

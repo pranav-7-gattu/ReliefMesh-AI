@@ -1,5 +1,5 @@
 -- 001_initial_schema.sql
--- ReliefMesh AI core relational schema (SQLite WAL + Foreign Keys)
+-- ReliefMesh AI core relational schema (SQLite and PostgreSQL)
 
 CREATE TABLE IF NOT EXISTS simulations (
   id TEXT PRIMARY KEY,

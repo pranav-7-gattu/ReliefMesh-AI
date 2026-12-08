@@ -24,8 +24,9 @@ export function createApp(
   app.use(cors({ origin: clientOrigin }));
   app.use(express.json({ limit: '1mb' }));
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    const simRow = dbContext.db
+  app.get('/api/health', async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+    const simRow = await dbContext.db
       .prepare('SELECT COUNT(*) AS count FROM simulations')
       .get() as { count: number };
 
@@ -34,7 +35,7 @@ export function createApp(
       service: 'reliefmesh-server',
       runtime: `Node ${process.version} (${process.platform}/${process.arch})`,
       database: {
-        engine: 'node:sqlite',
+        engine: dbContext.db.engine === 'sqlite' ? 'node:sqlite' : 'postgres',
         walMode: dbContext.walMode,
         foreignKeys: dbContext.foreignKeys,
         migrationsApplied: dbContext.migrationsApplied,
@@ -45,6 +46,9 @@ export function createApp(
     };
 
     res.json(payload);
+    } catch (error) {
+      next(error);
+    }
   });
 
   app.use('/api', createApiRouter(dbContext.db, engine, sseHub));

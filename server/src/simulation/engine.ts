@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { SqlDatabase } from '../db/database.js';
 import { randomUUID } from 'node:crypto';
 import type { RoutePath, SimulationRecord, SimulationStatus } from '@reliefmesh/shared';
 import { runOrchestrationPipeline } from '../agents/pipeline.js';
@@ -15,7 +15,11 @@ export type SimulationControlAction =
   | 'set_speed';
 
 export function computeSimulatedTimeIso(createdAt: string, tickCount: number): string {
-  const baseMs = Date.parse(createdAt.includes('T') ? createdAt : `${createdAt.replace(' ', 'T')}Z`);
+  const normalized = createdAt.includes('T') ? createdAt : createdAt.replace(' ', 'T');
+  const timestamp = /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(normalized)
+    ? normalized
+    : `${normalized}Z`;
+  const baseMs = Date.parse(timestamp);
   const startMs = Number.isFinite(baseMs) ? baseMs : Date.now();
   // Each simulated tick advances the disaster clock by 2 simulated minutes
   return new Date(startMs + tickCount * 120_000).toISOString();
@@ -40,15 +44,16 @@ export function mapSimulationRow(row: Record<string, unknown>): SimulationRecord
 
 export class SimulationEngine {
   private timers = new Map<string, NodeJS.Timeout>();
+  private runningTicks = new Set<string>();
 
   constructor(
-    private readonly db: DatabaseSync,
+    private readonly db: SqlDatabase,
     private readonly sseHub?: SseHub,
     private readonly baseIntervalMs = 2000
   ) {}
 
-  getSimulation(simulationId: string): SimulationRecord {
-    const row = this.db
+  async getSimulation(simulationId: string): Promise<SimulationRecord> {
+    const row = await this.db
       .prepare('SELECT * FROM simulations WHERE id = ?')
       .get(simulationId) as Record<string, unknown> | undefined;
 
@@ -58,21 +63,21 @@ export class SimulationEngine {
     return mapSimulationRow(row);
   }
 
-  control(
+  async control(
     simulationId: string,
     action: SimulationControlAction,
     speedMultiplier?: 1 | 2 | 5
-  ): { simulation: SimulationRecord; tickResult?: ReturnType<SimulationEngine['stepSimulation']> } {
-    const current = this.getSimulation(simulationId);
+  ): Promise<{ simulation: SimulationRecord; tickResult?: Awaited<ReturnType<SimulationEngine['stepSimulation']>> }> {
+    const current = await this.getSimulation(simulationId);
 
     if (action === 'start' || action === 'resume') {
       const speed = speedMultiplier ?? current.speedMultiplier;
-      this.db
+      await this.db
         .prepare("UPDATE simulations SET status = 'running', speed_multiplier = ?, updated_at = datetime('now') WHERE id = ?")
         .run(speed, simulationId);
 
       this.startTimer(simulationId, speed);
-      const updated = this.getSimulation(simulationId);
+      const updated = await this.getSimulation(simulationId);
       this.sseHub?.broadcast(simulationId, 'simulation_status', {
         status: updated.status,
         tickCount: updated.tickCount,
@@ -84,11 +89,11 @@ export class SimulationEngine {
 
     if (action === 'pause') {
       this.stopTimer(simulationId);
-      this.db
+      await this.db
         .prepare("UPDATE simulations SET status = 'paused', updated_at = datetime('now') WHERE id = ?")
         .run(simulationId);
 
-      const updated = this.getSimulation(simulationId);
+      const updated = await this.getSimulation(simulationId);
       this.sseHub?.broadcast(simulationId, 'simulation_status', {
         status: updated.status,
         tickCount: updated.tickCount,
@@ -100,14 +105,14 @@ export class SimulationEngine {
 
     if (action === 'set_speed') {
       const speed = speedMultiplier ?? current.speedMultiplier;
-      this.db
+      await this.db
         .prepare("UPDATE simulations SET speed_multiplier = ?, updated_at = datetime('now') WHERE id = ?")
         .run(speed, simulationId);
 
       if (current.status === 'running') {
         this.startTimer(simulationId, speed);
       }
-      const updated = this.getSimulation(simulationId);
+      const updated = await this.getSimulation(simulationId);
       this.sseHub?.broadcast(simulationId, 'simulation_status', {
         status: updated.status,
         tickCount: updated.tickCount,
@@ -118,14 +123,14 @@ export class SimulationEngine {
     }
 
     if (action === 'step') {
-      const tickResult = this.stepSimulation(simulationId);
-      return { simulation: this.getSimulation(simulationId), tickResult };
+      const tickResult = await this.stepSimulation(simulationId);
+      return { simulation: await this.getSimulation(simulationId), tickResult };
     }
 
     if (action === 'reset') {
       this.stopTimer(simulationId);
-      resetSimulationScenario(this.db, simulationId);
-      const updated = this.getSimulation(simulationId);
+      await resetSimulationScenario(this.db, simulationId);
+      const updated = await this.getSimulation(simulationId);
       this.sseHub?.broadcast(simulationId, 'simulation_status', {
         status: updated.status,
         tickCount: updated.tickCount,
@@ -139,17 +144,16 @@ export class SimulationEngine {
     throw new Error(`Unsupported control action: ${String(action)}`);
   }
 
-  stepSimulation(simulationId: string): {
+  async stepSimulation(simulationId: string): Promise<{
     tickCount: number;
     simulatedTimeIso: string;
     vehiclesMoved: number;
     dispatchesCompleted: number;
     pipelineTriggered: boolean;
     proposalsCreatedCount: number;
-  } {
-    const sim = this.getSimulation(simulationId);
-    const nextTick = sim.tickCount + 1;
+  }> {
     const nowIso = new Date().toISOString();
+    let nextTick = 0;
 
     let vehiclesMoved = 0;
     let dispatchesCompleted = 0;
@@ -158,14 +162,19 @@ export class SimulationEngine {
     let weatherChanged = false;
     let shelterChanged = false;
 
-    this.db.exec('BEGIN IMMEDIATE;');
-    try {
-      this.db
+    await this.db.transaction(async () => {
+      const lockSuffix = this.db.engine === 'postgres' ? ' FOR UPDATE' : '';
+      const simRow = await this.db
+        .prepare(`SELECT tick_count FROM simulations WHERE id = ?${lockSuffix}`)
+        .get(simulationId) as { tick_count: number | string } | undefined;
+      if (!simRow) throw new Error(`Simulation "${simulationId}" not found.`);
+      nextTick = Number(simRow.tick_count) + 1;
+      await this.db
         .prepare('UPDATE simulations SET tick_count = ?, updated_at = ? WHERE id = ?')
         .run(nextTick, nowIso, simulationId);
 
       // 1. Evolve simulated weather gently using deterministic oscillation
-      const weatherRows = this.db
+      const weatherRows = await this.db
         .prepare('SELECT * FROM weather_snapshots WHERE simulation_id = ?')
         .all(simulationId) as Array<Record<string, unknown>>;
 
@@ -182,7 +191,7 @@ export class SimulationEngine {
 
         if (nextWind !== Number(w.wind_kph) || nextFlood !== Number(w.flood_depth_m)) {
           weatherChanged = true;
-          this.db
+          await this.db
             .prepare(
               'UPDATE weather_snapshots SET wind_kph = ?, rainfall_mm_hr = ?, flood_depth_m = ?, severity_index = ?, recorded_at = ? WHERE id = ?'
             )
@@ -191,7 +200,7 @@ export class SimulationEngine {
       }
 
       // 2. Advance active dispatches & vehicle positions
-      const activeDispatches = this.db
+      const activeDispatches = await this.db
         .prepare("SELECT * FROM dispatches WHERE simulation_id = ? AND status IN ('en_route', 'arrived')")
         .all(simulationId) as Array<Record<string, unknown>>;
 
@@ -201,10 +210,10 @@ export class SimulationEngine {
         const incidentId = String(dsp.incident_id);
         const shelterId = dsp.shelter_id ? String(dsp.shelter_id) : null;
 
-        const vehicle = this.db
+        const vehicle = await this.db
           .prepare('SELECT * FROM vehicles WHERE id = ?')
           .get(vehicleId) as Record<string, unknown> | undefined;
-        const incident = this.db
+        const incident = await this.db
           .prepare('SELECT * FROM incidents WHERE id = ?')
           .get(incidentId) as Record<string, unknown> | undefined;
 
@@ -235,20 +244,20 @@ export class SimulationEngine {
           vehiclesMoved++;
 
           if (nextEta <= 0) {
-            this.db
+            await this.db
               .prepare("UPDATE dispatches SET status = 'arrived', eta_min = 0 WHERE id = ?")
               .run(dispatchId);
-            this.db
+            await this.db
               .prepare(
                 "UPDATE vehicles SET status = 'on_scene', current_sector_id = ?, pos_x = ?, pos_y = ?, fuel_pct = ?, updated_at = ? WHERE id = ?"
               )
               .run(String(incident.sector_id), targetX, targetY, nextFuel, nowIso, vehicleId);
-            this.db
+            await this.db
               .prepare("UPDATE incidents SET status = 'in_progress', updated_at = ? WHERE id = ?")
               .run(nowIso, incidentId);
           } else {
-            this.db.prepare('UPDATE dispatches SET eta_min = ? WHERE id = ?').run(nextEta, dispatchId);
-            this.db
+            await this.db.prepare('UPDATE dispatches SET eta_min = ? WHERE id = ?').run(nextEta, dispatchId);
+            await this.db
               .prepare(
                 'UPDATE vehicles SET current_sector_id = ?, pos_x = ?, pos_y = ?, fuel_pct = ?, updated_at = ? WHERE id = ?'
               )
@@ -257,11 +266,11 @@ export class SimulationEngine {
         } else if (dsp.status === 'arrived') {
           // On-scene intervention completes in 1 tick -> resolve incident, transfer evacuees if shelter assigned, free vehicle
           dispatchesCompleted++;
-          this.db
+          await this.db
             .prepare("UPDATE dispatches SET status = 'completed', completed_at = ? WHERE id = ?")
             .run(nowIso, dispatchId);
 
-          this.db
+          await this.db
             .prepare("UPDATE incidents SET status = 'resolved', resolved_at = ?, updated_at = ? WHERE id = ?")
             .run(nowIso, nowIso, incidentId);
 
@@ -270,7 +279,7 @@ export class SimulationEngine {
           let finalY = Number(incident.pos_y);
 
           if (shelterId) {
-            const shelter = this.db
+            const shelter = await this.db
               .prepare('SELECT * FROM shelters WHERE id = ?')
               .get(shelterId) as Record<string, unknown> | undefined;
 
@@ -294,7 +303,7 @@ export class SimulationEngine {
               const nextStatus =
                 newOcc >= capacity ? 'full' : newOcc / capacity >= 0.85 ? 'near_capacity' : 'open';
 
-              this.db
+              await this.db
                 .prepare(
                   'UPDATE shelters SET occupancy_current = ?, medical_beds_used = ?, status = ?, updated_at = ? WHERE id = ?'
                 )
@@ -307,13 +316,13 @@ export class SimulationEngine {
             }
           }
 
-          this.db
+          await this.db
             .prepare(
               "UPDATE vehicles SET status = 'available', current_sector_id = ?, pos_x = ?, pos_y = ?, assigned_incident_id = NULL, route_json = NULL, updated_at = ? WHERE id = ?"
             )
             .run(finalSectorId, finalX, finalY, nowIso, vehicleId);
 
-          this.db
+          await this.db
             .prepare(
               'INSERT INTO event_logs (id, simulation_id, level, category, message, metadata_json, is_simulated, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'
             )
@@ -330,7 +339,7 @@ export class SimulationEngine {
       }
 
       // 3. Gradual shelter reserve consumption
-      const shelters = this.db
+      const shelters = await this.db
         .prepare("SELECT id, water_pct, power_pct, occupancy_current FROM shelters WHERE simulation_id = ? AND status != 'offline'")
         .all(simulationId) as Array<{ id: string; water_pct: number; power_pct: number; occupancy_current: number }>;
 
@@ -339,26 +348,18 @@ export class SimulationEngine {
         const nextWater = Math.max(0, Math.round((sh.water_pct - 0.4) * 10) / 10);
         const nextPower = Math.max(0, Math.round((sh.power_pct - 0.3) * 10) / 10);
         if (nextWater !== sh.water_pct || nextPower !== sh.power_pct) {
-          this.db
+          await this.db
             .prepare('UPDATE shelters SET water_pct = ?, power_pct = ?, updated_at = ? WHERE id = ?')
             .run(nextWater, nextPower, nowIso, sh.id);
         }
       }
 
-      this.db.exec('COMMIT;');
-    } catch (error) {
-      try {
-        this.db.exec('ROLLBACK;');
-      } catch {
-        // ignore
-      }
-      throw error;
-    }
+    });
 
     // 4. Assess whether orchestration pipeline should run
     const needsTriageOrProposal = Number(
       (
-        this.db
+        await this.db
           .prepare(
             "SELECT COUNT(*) AS count FROM incidents WHERE simulation_id = ? AND status IN ('open', 'triaged')"
           )
@@ -370,7 +371,7 @@ export class SimulationEngine {
     let proposalsCreatedCount = 0;
 
     if (needsTriageOrProposal > 0 || dispatchesCompleted > 0 || nextTick % 3 === 0) {
-      const pipelineResult = runOrchestrationPipeline(this.db, simulationId);
+      const pipelineResult = await runOrchestrationPipeline(this.db, simulationId);
       pipelineTriggered = true;
       proposalsCreatedCount = pipelineResult.proposalsCreated.length;
       if (proposalsCreatedCount > 0) {
@@ -388,9 +389,9 @@ export class SimulationEngine {
     }
 
     // 5. Update after_current intervention snapshot from real DB state
-    saveAfterSnapshot(this.db, simulationId, nextTick);
+    await saveAfterSnapshot(this.db, simulationId, nextTick);
 
-    const updatedSim = this.getSimulation(simulationId);
+    const updatedSim = await this.getSimulation(simulationId);
 
     if (weatherChanged) {
       this.sseHub?.broadcast(simulationId, 'weather_changed', { tickCount: nextTick });
@@ -446,12 +447,14 @@ export class SimulationEngine {
     this.stopTimer(simulationId);
     const intervalMs = Math.max(20, Math.round(this.baseIntervalMs / speedMultiplier));
     const timer = setInterval(() => {
-      try {
-        this.stepSimulation(simulationId);
-      } catch (err) {
-        console.error(`[SimulationEngine] tick error for ${simulationId}:`, err);
-        this.stopTimer(simulationId);
-      }
+      if (this.runningTicks.has(simulationId)) return;
+      this.runningTicks.add(simulationId);
+      void this.stepSimulation(simulationId)
+        .catch((err) => {
+          console.error(`[SimulationEngine] tick error for ${simulationId}:`, err);
+          this.stopTimer(simulationId);
+        })
+        .finally(() => this.runningTicks.delete(simulationId));
     }, intervalMs);
     this.timers.set(simulationId, timer);
   }

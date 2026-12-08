@@ -10,24 +10,23 @@ dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 const port = Number(process.env.PORT ?? 4000);
 const clientOrigin = process.env.CLIENT_ORIGIN ?? 'http://localhost:5173';
 
-const dbContext = initializeDatabase();
+const dbContext = await initializeDatabase();
 const { app, engine, sseHub } = createApp(dbContext, clientOrigin);
 
 const server = app.listen(port, () => {
   console.log(
-    `[ReliefMesh Server] Listening on http://localhost:${port} | node:sqlite WAL=${dbContext.walMode} FK=${dbContext.foreignKeys}`
+    `[ReliefMesh Server] Listening on http://localhost:${port} | ${dbContext.db.engine} WAL=${dbContext.walMode} FK=${dbContext.foreignKeys}`
   );
 });
 
-function shutdown(signal: string) {
+async function shutdown(signal: string) {
   console.log(`[ReliefMesh Server] Received ${signal}, shutting down cleanly...`);
   engine.stopAll();
   sseHub.closeAll();
-  server.close(() => {
-    dbContext.db.close();
-    process.exit(0);
-  });
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await dbContext.db.close();
+  process.exit(0);
 }
 
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));

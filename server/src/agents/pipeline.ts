@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { SqlDatabase } from '../db/database.js';
 import { randomUUID } from 'node:crypto';
 import type { PipelineRunResult } from '@reliefmesh/shared';
 import { loadMeshContext } from './repository.js';
@@ -10,22 +10,24 @@ import { runShelterAgent } from './shelterAgent.js';
 import { runCoordinationAgent } from './coordinationAgent.js';
 
 /**
- * Runs the complete sequential six-agent orchestration pipeline inside a SQLite transaction.
+ * Runs the complete sequential six-agent orchestration pipeline inside a database transaction.
  * Stages:
  *   1. PriorityAgent -> 2. HazardAgent -> 3. RoutingAgent ->
  *   4. DispatchAgent -> 5. ShelterAgent -> 6. CoordinationAgent
  * Produces `pending_approval` dispatch proposals ONLY; never creates live dispatches without human sign-off.
  */
-export function runOrchestrationPipeline(
-  db: DatabaseSync,
+export async function runOrchestrationPipeline(
+  db: SqlDatabase,
   simulationId: string,
   nowMs = Date.now()
-): PipelineRunResult {
+): Promise<PipelineRunResult> {
   const cycleId = `cyc-${nowMs}-${randomUUID().slice(0, 6)}`;
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    const ctx = loadMeshContext(db, simulationId, cycleId, nowMs);
+  return db.transaction(async () => {
+    if (db.engine === 'postgres') {
+      await db.prepare('SELECT id FROM simulations WHERE id = ? FOR UPDATE').get(simulationId);
+    }
+    const ctx = await loadMeshContext(db, simulationId, cycleId, nowMs);
 
     // Execute the 6 agents sequentially
     runPriorityAgent(ctx);
@@ -42,7 +44,7 @@ export function runOrchestrationPipeline(
       WHERE id = ?
     `);
     for (const inc of ctx.incidents) {
-      updateIncident.run(
+      await updateIncident.run(
         inc.priorityScore,
         inc.priorityBreakdown ? JSON.stringify(inc.priorityBreakdown) : null,
         inc.status,
@@ -56,7 +58,7 @@ export function runOrchestrationPipeline(
       UPDATE sectors SET hazard_level = ? WHERE id = ?
     `);
     for (const sec of ctx.sectors) {
-      updateSector.run(sec.hazardLevel, sec.id);
+      await updateSector.run(sec.hazardLevel, sec.id);
     }
 
     // Persist updated road risk/conditions
@@ -66,7 +68,7 @@ export function runOrchestrationPipeline(
       WHERE id = ?
     `);
     for (const road of ctx.roads) {
-      updateRoad.run(
+      await updateRoad.run(
         road.condition,
         road.floodSeverity,
         road.envRisk,
@@ -81,7 +83,7 @@ export function runOrchestrationPipeline(
       UPDATE shelters SET status = ?, updated_at = ? WHERE id = ?
     `);
     for (const sh of ctx.shelters) {
-      updateShelter.run(sh.status, ctx.nowIso, sh.id);
+      await updateShelter.run(sh.status, ctx.nowIso, sh.id);
     }
 
     // Expire stale pending proposals
@@ -89,7 +91,7 @@ export function runOrchestrationPipeline(
       UPDATE dispatch_proposals SET status = 'expired' WHERE id = ? AND status = 'pending_approval'
     `);
     for (const expiredId of ctx.expiredProposalIds) {
-      expireProposal.run(expiredId);
+      await expireProposal.run(expiredId);
     }
 
     // Insert new pending_approval proposals
@@ -101,7 +103,7 @@ export function runOrchestrationPipeline(
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?)
     `);
     for (const prop of approvedProposalsToStage) {
-      insertProposal.run(
+      await insertProposal.run(
         prop.id,
         prop.simulationId,
         prop.cycleId,
@@ -120,7 +122,7 @@ export function runOrchestrationPipeline(
     }
 
     // Insert coordinated Action Plan
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO action_plans (
         id, simulation_id, cycle_id, summary, conflicts_detected_count,
         conflicts_resolved_json, proposals_created_count, is_simulated, created_at
@@ -143,8 +145,8 @@ export function runOrchestrationPipeline(
         decision_summary, rationale, confidence, inputs_json, outputs_json, is_simulated, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
     `);
-    ctx.decisions.forEach((d, idx) => {
-      insertDecision.run(
+    for (const [idx, d] of ctx.decisions.entries()) {
+      await insertDecision.run(
         `dec-${cycleId}-${idx + 1}`,
         simulationId,
         cycleId,
@@ -159,7 +161,7 @@ export function runOrchestrationPipeline(
         JSON.stringify(d.outputsJson),
         ctx.nowIso
       );
-    });
+    }
 
     // Persist event logs
     const insertEvent = db.prepare(`
@@ -167,8 +169,8 @@ export function runOrchestrationPipeline(
         id, simulation_id, level, category, message, metadata_json, is_simulated, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
     `);
-    ctx.events.forEach((ev, idx) => {
-      insertEvent.run(
+    for (const [idx, ev] of ctx.events.entries()) {
+      await insertEvent.run(
         `evt-${cycleId}-${idx + 1}`,
         simulationId,
         ev.level,
@@ -177,9 +179,7 @@ export function runOrchestrationPipeline(
         JSON.stringify(ev.metadataJson),
         ctx.nowIso
       );
-    });
-
-    db.exec('COMMIT;');
+    }
 
     return {
       cycleId,
@@ -192,8 +192,5 @@ export function runOrchestrationPipeline(
       decisionsCount: ctx.decisions.length,
       isSimulated: true,
     };
-  } catch (error) {
-    db.exec('ROLLBACK;');
-    throw error;
-  }
+  });
 }

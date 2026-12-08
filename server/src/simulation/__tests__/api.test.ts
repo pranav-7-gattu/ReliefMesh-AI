@@ -6,7 +6,7 @@ import { initializeDatabase } from '../../db/init.js';
 import { createApp } from '../../app.js';
 
 async function startTestServer() {
-  const dbContext = initializeDatabase(':memory:');
+  const dbContext = await initializeDatabase(':memory:');
   const { app, engine, sseHub } = createApp(dbContext, '*', { baseTickMs: 120 });
 
   const server = http.createServer(app);
@@ -32,7 +32,7 @@ async function startTestServer() {
     engine.stopAll();
     sseHub.closeAll();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    dbContext.db.close();
+    await dbContext.db.close();
   }
 
   return { baseUrl, dbContext, sseHub, request, cleanup };
@@ -426,6 +426,32 @@ describe('Phase 3: Simulation Engine, Human Approval Workflow, REST API & SSE', 
       });
       assert.equal(badInc.status, 400);
       assert.equal(badInc.data.error.code, 'VALIDATION_ERROR');
+
+      const overCountInc = await srv.request<{ error: { code: string } }>('POST', '/api/incidents', {
+        simulationId: srv.dbContext.defaultSimulationId,
+        sectorId: 'sec-a1',
+        title: 'Invalid Vulnerable Count',
+        description: 'Vulnerable population exceeds the affected population.',
+        category: 'rescue',
+        severity: 'P1',
+        peopleAffected: 4,
+        vulnerableAffected: 5,
+        casualtiesEst: 0,
+      });
+      assert.equal(overCountInc.status, 400);
+      assert.equal(overCountInc.data.error.code, 'VALIDATION_ERROR');
+
+      const noDispatchAnalytics = await srv.request<{
+        afterCurrent: { avgResponseTimeMin: number | null; avgRouteRisk: number | null };
+        deltas: { avgResponseTimeMin: number | null; avgRouteRisk: number | null };
+      }>(
+        'GET',
+        `/api/analytics/comparison?simulationId=${srv.dbContext.defaultSimulationId}`
+      );
+      assert.equal(noDispatchAnalytics.data.afterCurrent.avgResponseTimeMin, null);
+      assert.equal(noDispatchAnalytics.data.afterCurrent.avgRouteRisk, null);
+      assert.equal(noDispatchAnalytics.data.deltas.avgResponseTimeMin, null);
+      assert.equal(noDispatchAnalytics.data.deltas.avgRouteRisk, null);
 
       // 404 missing proposal / simulation / road
       const missingSim = await srv.request<{ error: { code: string } }>(

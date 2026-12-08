@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { SqlDatabase } from '../db/database.js';
 import type {
   ActionPlanRecord,
   AgentDecisionRecord,
@@ -21,9 +21,9 @@ function parseJson<T>(raw: string | null, fallback: T): T {
   }
 }
 
-export function resolveActiveSimulationId(db: DatabaseSync, requestedId?: string): string {
+export async function resolveActiveSimulationId(db: SqlDatabase, requestedId?: string): Promise<string> {
   if (requestedId) {
-    const found = db
+    const found = await db
       .prepare('SELECT id FROM simulations WHERE id = ?')
       .get(requestedId) as { id: string } | undefined;
     if (!found) {
@@ -32,7 +32,7 @@ export function resolveActiveSimulationId(db: DatabaseSync, requestedId?: string
     return found.id;
   }
 
-  const first = db
+  const first = await db
     .prepare('SELECT id FROM simulations ORDER BY created_at ASC LIMIT 1')
     .get() as { id: string } | undefined;
   if (!first) {
@@ -41,19 +41,19 @@ export function resolveActiveSimulationId(db: DatabaseSync, requestedId?: string
   return first.id;
 }
 
-export function getDashboardSnapshot(
-  db: DatabaseSync,
+export async function getDashboardSnapshot(
+  db: SqlDatabase,
   requestedSimulationId?: string
-): DashboardSnapshotResponse {
-  const simulationId = resolveActiveSimulationId(db, requestedSimulationId);
-  const simRow = db
+): Promise<DashboardSnapshotResponse> {
+  const simulationId = await resolveActiveSimulationId(db, requestedSimulationId);
+  const simRow = await db
     .prepare('SELECT * FROM simulations WHERE id = ?')
     .get(simulationId) as Record<string, unknown>;
   const simulation = mapSimulationRow(simRow);
 
-  const ctx = loadMeshContext(db, simulationId, 'snapshot');
+  const ctx = await loadMeshContext(db, simulationId, 'snapshot');
 
-  const dispatchRows = db
+  const dispatchRows = await db
     .prepare('SELECT * FROM dispatches WHERE simulation_id = ? ORDER BY created_at DESC')
     .all(simulationId) as Array<Record<string, unknown>>;
 
@@ -80,7 +80,7 @@ export function getDashboardSnapshot(
     completedAt: r.completed_at ? String(r.completed_at) : null,
   }));
 
-  const planRow = db
+  const planRow = await db
     .prepare('SELECT * FROM action_plans WHERE simulation_id = ? ORDER BY created_at DESC LIMIT 1')
     .get(simulationId) as Record<string, unknown> | undefined;
 
@@ -101,7 +101,7 @@ export function getDashboardSnapshot(
       }
     : null;
 
-  const decisionRows = db
+  const decisionRows = await db
     .prepare('SELECT * FROM agent_decisions WHERE simulation_id = ? ORDER BY created_at DESC, stage_order ASC LIMIT 30')
     .all(simulationId) as Array<Record<string, unknown>>;
 
@@ -122,7 +122,7 @@ export function getDashboardSnapshot(
     createdAt: String(r.created_at),
   }));
 
-  const eventRows = db
+  const eventRows = await db
     .prepare('SELECT * FROM event_logs WHERE simulation_id = ? ORDER BY created_at DESC LIMIT 40')
     .all(simulationId) as Array<Record<string, unknown>>;
 

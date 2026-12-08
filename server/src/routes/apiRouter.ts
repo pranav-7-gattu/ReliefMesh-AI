@@ -1,7 +1,7 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { DatabaseSync } from 'node:sqlite';
+import type { SqlDatabase } from '../db/database.js';
 import type {
   ActionPlanRecord,
   AgentDecisionRecord,
@@ -94,6 +94,14 @@ const createIncidentSchema = z.object({
   peopleAffected: z.number().int().min(1).max(50000),
   vulnerableAffected: z.number().int().min(0).max(50000).default(0),
   casualtiesEst: z.number().int().min(0).max(10000).default(0),
+}).superRefine((incident, context) => {
+  if (incident.vulnerableAffected > incident.peopleAffected) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['vulnerableAffected'],
+      message: 'Vulnerable population cannot exceed people affected.',
+    });
+  }
 });
 
 const updateIncidentSchema = z.object({
@@ -160,70 +168,74 @@ const runCycleSchema = z.object({
 });
 
 export function createApiRouter(
-  db: DatabaseSync,
+  db: SqlDatabase,
   engine: SimulationEngine,
   sseHub: SseHub
 ): Router {
   const router = Router();
 
   // Dashboard
-  router.get('/dashboard', (req: Request, res: Response, next: NextFunction) => {
+  router.get('/dashboard', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const simId = typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined;
-      res.json(getDashboardSnapshot(db, simId));
+      res.json(await getDashboardSnapshot(db, simId));
     } catch (err) {
       next(safeWrap(err));
     }
   });
 
   // Simulations
-  router.get('/simulations', (_req: Request, res: Response) => {
-    const rows = db
-      .prepare('SELECT * FROM simulations ORDER BY created_at DESC')
-      .all() as Array<Record<string, unknown>>;
-    res.json({
-      simulations: rows.map(mapSimulationRow),
-      availablePresets: [
-        { scenarioType: 'coastal_cyclone', label: 'Coastal Cyclone' },
-        { scenarioType: 'urban_earthquake', label: 'Metro Earthquake & Grid Outage' },
-        { scenarioType: 'flash_flood_valley', label: 'Flash Flood Valley' },
-      ],
-      isSimulated: true,
-    });
+  router.get('/simulations', async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const rows = await db
+        .prepare('SELECT * FROM simulations ORDER BY created_at DESC')
+        .all() as Array<Record<string, unknown>>;
+      res.json({
+        simulations: rows.map(mapSimulationRow),
+        availablePresets: [
+          { scenarioType: 'coastal_cyclone', label: 'Coastal Cyclone' },
+          { scenarioType: 'urban_earthquake', label: 'Metro Earthquake & Grid Outage' },
+          { scenarioType: 'flash_flood_valley', label: 'Flash Flood Valley' },
+        ],
+        isSimulated: true,
+      });
+    } catch (error) {
+      next(safeWrap(error));
+    }
   });
 
-  router.post('/simulations', (req: Request, res: Response, next: NextFunction) => {
+  router.post('/simulations', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const body = validateBody(createSimulationSchema, req.body);
-      const simulationId = createSimulationFromScenario(db, body.scenarioType, body.name);
-      const sim = engine.getSimulation(simulationId);
+      const simulationId = await createSimulationFromScenario(db, body.scenarioType, body.name);
+      const sim = await engine.getSimulation(simulationId);
       res.status(201).json({ simulation: sim, isSimulated: true });
     } catch (err) {
       next(safeWrap(err));
     }
   });
 
-  router.post('/simulations/:id/control', (req: Request, res: Response, next: NextFunction) => {
+  router.post('/simulations/:id/control', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const id = String(req.params.id);
       const body = validateBody(controlSimulationSchema, req.body);
       if (body.action === 'set_speed' && !body.speedMultiplier) {
         throw new HttpError(400, 'VALIDATION_ERROR', 'speedMultiplier (1, 2, or 5) is required for set_speed.');
       }
-      const result = engine.control(id, body.action, body.speedMultiplier);
+      const result = await engine.control(id, body.action, body.speedMultiplier);
       res.json({ ...result, isSimulated: true });
     } catch (err) {
       next(safeWrap(err));
     }
   });
 
-  router.post('/simulations/:id/stress-test', (req: Request, res: Response, next: NextFunction) => {
+  router.post('/simulations/:id/stress-test', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const simulationId = String(req.params.id);
-      engine.getSimulation(simulationId); // verify exists
+      await engine.getSimulation(simulationId); // verify exists
       const body = validateBody(stressTestSchema, req.body ?? {});
 
-      const sectors = db
+      const sectors = await db
         .prepare('SELECT id, code, grid_x, grid_y FROM sectors WHERE simulation_id = ? ORDER BY code ASC')
         .all(simulationId) as Array<{ id: string; code: string; grid_x: number; grid_y: number }>;
 
@@ -233,8 +245,7 @@ export function createApiRouter(
       const categories = ['medical', 'rescue', 'fire', 'flood', 'supply'] as const;
       const severities = ['P1', 'P2', 'P1', 'P3'] as const;
 
-      db.exec('BEGIN IMMEDIATE;');
-      try {
+      await db.transaction(async () => {
         for (let i = 0; i < body.count; i++) {
           const sec = sectors[i % sectors.length]!;
           const incId = `inc-stress-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
@@ -243,7 +254,7 @@ export function createApiRouter(
           const posX = 185 + sec.grid_x * 340;
           const posY = 100 + sec.grid_y * 165;
 
-          db.prepare(`
+          await db.prepare(`
             INSERT INTO incidents (
               id, simulation_id, sector_id, title, description, category, severity,
               status, people_affected, vulnerable_affected, casualties_est, pos_x, pos_y, created_at, updated_at
@@ -267,7 +278,7 @@ export function createApiRouter(
           createdIds.push(incId);
         }
 
-        db.prepare(`
+        await db.prepare(`
           INSERT INTO event_logs (id, simulation_id, level, category, message, metadata_json, is_simulated, created_at)
           VALUES (?, ?, 'warn', 'simulator', ?, ?, 1, ?)
         `).run(
@@ -278,19 +289,11 @@ export function createApiRouter(
           nowIso
         );
 
-        db.exec('COMMIT;');
-      } catch (err) {
-        try {
-          db.exec('ROLLBACK;');
-        } catch {
-          // ignore
-        }
-        throw err;
-      }
+      });
 
-      const pipelineResult = runOrchestrationPipeline(db, simulationId);
-      const sim = engine.getSimulation(simulationId);
-      saveAfterSnapshot(db, simulationId, sim.tickCount);
+      const pipelineResult = await runOrchestrationPipeline(db, simulationId);
+      const sim = await engine.getSimulation(simulationId);
+      await saveAfterSnapshot(db, simulationId, sim.tickCount);
 
       sseHub.broadcast(simulationId, 'incident_created', { incidentIds: createdIds });
       if (pipelineResult.proposalsCreated.length > 0) {
@@ -315,16 +318,16 @@ export function createApiRouter(
   });
 
   // Incidents
-  router.get('/incidents', (req: Request, res: Response, next: NextFunction) => {
+  router.get('/incidents', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const simId = resolveActiveSimulationId(
+      const simId = await resolveActiveSimulationId(
         db,
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
       const statusFilter = typeof req.query.status === 'string' ? req.query.status : undefined;
       const severityFilter = typeof req.query.severity === 'string' ? req.query.severity : undefined;
 
-      const ctx = loadMeshContext(db, simId, 'read-incidents');
+      const ctx = await loadMeshContext(db, simId, 'read-incidents');
       const filtered = ctx.incidents
         .filter((i) => (!statusFilter ? true : i.status === statusFilter))
         .filter((i) => (!severityFilter ? true : i.severity === severityFilter))
@@ -336,12 +339,12 @@ export function createApiRouter(
     }
   });
 
-  router.post('/incidents', (req: Request, res: Response, next: NextFunction) => {
+  router.post('/incidents', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const body = validateBody(createIncidentSchema, req.body);
-      const simulationId = resolveActiveSimulationId(db, body.simulationId);
+      const simulationId = await resolveActiveSimulationId(db, body.simulationId);
 
-      const sector = db
+      const sector = await db
         .prepare('SELECT id, code, grid_x, grid_y FROM sectors WHERE id = ? AND simulation_id = ?')
         .get(body.sectorId, simulationId) as
         | { id: string; code: string; grid_x: number; grid_y: number }
@@ -363,45 +366,47 @@ export function createApiRouter(
       const posX = 185 + sector.grid_x * 340;
       const posY = 100 + sector.grid_y * 165;
 
-      db.prepare(`
-        INSERT INTO incidents (
-          id, simulation_id, sector_id, title, description, category, severity,
-          status, people_affected, vulnerable_affected, casualties_est, pos_x, pos_y, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        incidentId,
-        simulationId,
-        sector.id,
-        body.title,
-        body.description,
-        body.category,
-        body.severity,
-        body.peopleAffected,
-        body.vulnerableAffected,
-        body.casualtiesEst,
-        posX,
-        posY,
-        nowIso,
-        nowIso
-      );
+      await db.transaction(async () => {
+        await db.prepare(`
+          INSERT INTO incidents (
+            id, simulation_id, sector_id, title, description, category, severity,
+            status, people_affected, vulnerable_affected, casualties_est, pos_x, pos_y, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          incidentId,
+          simulationId,
+          sector.id,
+          body.title,
+          body.description,
+          body.category,
+          body.severity,
+          body.peopleAffected,
+          body.vulnerableAffected,
+          body.casualtiesEst,
+          posX,
+          posY,
+          nowIso,
+          nowIso
+        );
 
-      db.prepare(`
-        INSERT INTO event_logs (id, simulation_id, level, category, message, metadata_json, is_simulated, created_at)
-        VALUES (?, ?, ?, 'incident', ?, ?, 1, ?)
-      `).run(
-        `evt-inc-${randomUUID().slice(0, 8)}`,
-        simulationId,
-        body.severity === 'P1' ? 'critical' : 'warn',
-        `New ${body.severity} SOS incident reported in ${sector.code}: "${body.title}" [SIMULATED].`,
-        JSON.stringify({ incidentId, sectorId: sector.id }),
-        nowIso
-      );
+        await db.prepare(`
+          INSERT INTO event_logs (id, simulation_id, level, category, message, metadata_json, is_simulated, created_at)
+          VALUES (?, ?, ?, 'incident', ?, ?, 1, ?)
+        `).run(
+          `evt-inc-${randomUUID().slice(0, 8)}`,
+          simulationId,
+          body.severity === 'P1' ? 'critical' : 'warn',
+          `New ${body.severity} SOS incident reported in ${sector.code}: "${body.title}" [SIMULATED].`,
+          JSON.stringify({ incidentId, sectorId: sector.id }),
+          nowIso
+        );
+      });
 
-      const pipelineResult = runOrchestrationPipeline(db, simulationId);
-      const sim = engine.getSimulation(simulationId);
-      saveAfterSnapshot(db, simulationId, sim.tickCount);
+      const pipelineResult = await runOrchestrationPipeline(db, simulationId);
+      const sim = await engine.getSimulation(simulationId);
+      await saveAfterSnapshot(db, simulationId, sim.tickCount);
 
-      const ctx = loadMeshContext(db, simulationId, 'read-created');
+      const ctx = await loadMeshContext(db, simulationId, 'read-created');
       const createdIncident = ctx.incidents.find((i) => i.id === incidentId);
 
       sseHub.broadcast(simulationId, 'incident_created', { incident: createdIncident });
@@ -426,12 +431,12 @@ export function createApiRouter(
     }
   });
 
-  router.patch('/incidents/:id', (req: Request, res: Response, next: NextFunction) => {
+  router.patch('/incidents/:id', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const id = String(req.params.id);
       const body = validateBody(updateIncidentSchema, req.body);
 
-      const existing = db
+      const existing = await db
         .prepare('SELECT * FROM incidents WHERE id = ?')
         .get(id) as Record<string, unknown> | undefined;
       if (!existing) {
@@ -445,17 +450,17 @@ export function createApiRouter(
       const resolvedAt =
         nextStatus === 'resolved' ? String(existing.resolved_at ?? nowIso) : null;
 
-      db.prepare(`
+      await db.prepare(`
         UPDATE incidents
         SET status = ?, severity = ?, description = ?, resolved_at = ?, updated_at = ?
         WHERE id = ?
       `).run(nextStatus, nextSeverity, nextDesc, resolvedAt, nowIso, id);
 
       const simId = String(existing.simulation_id);
-      const sim = engine.getSimulation(simId);
-      saveAfterSnapshot(db, simId, sim.tickCount);
+      const sim = await engine.getSimulation(simId);
+      await saveAfterSnapshot(db, simId, sim.tickCount);
 
-      const ctx = loadMeshContext(db, simId, 'read-updated');
+      const ctx = await loadMeshContext(db, simId, 'read-updated');
       const updated = ctx.incidents.find((i) => i.id === id);
 
       sseHub.broadcast(simId, 'incident_updated', { incident: updated });
@@ -466,14 +471,14 @@ export function createApiRouter(
   });
 
   // Proposals & Human Approval Gate
-  router.get('/proposals', (req: Request, res: Response, next: NextFunction) => {
+  router.get('/proposals', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const simId = resolveActiveSimulationId(
+      const simId = await resolveActiveSimulationId(
         db,
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
       const statusFilter = typeof req.query.status === 'string' ? req.query.status : undefined;
-      const ctx = loadMeshContext(db, simId, 'read-proposals');
+      const ctx = await loadMeshContext(db, simId, 'read-proposals');
       const proposals = ctx.existingProposals.filter((p) =>
         statusFilter ? p.status === statusFilter : true
       );
@@ -483,18 +488,18 @@ export function createApiRouter(
     }
   });
 
-  router.post('/proposals/:id/approve', (req: Request, res: Response, next: NextFunction) => {
+  router.post('/proposals/:id/approve', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const id = String(req.params.id);
       const body = validateBody(approveProposalSchema, req.body ?? {});
-      const result = approveDispatchProposal(db, id, body.reviewedBy);
+      const result = await approveDispatchProposal(db, id, body.reviewedBy);
 
-      const propRow = db
+      const propRow = await db
         .prepare('SELECT simulation_id FROM dispatch_proposals WHERE id = ?')
         .get(id) as { simulation_id: string };
       const simId = propRow.simulation_id;
-      const sim = engine.getSimulation(simId);
-      saveAfterSnapshot(db, simId, sim.tickCount);
+      const sim = await engine.getSimulation(simId);
+      await saveAfterSnapshot(db, simId, sim.tickCount);
 
       sseHub.broadcast(simId, 'proposal_approved', { ...result });
       sseHub.broadcast(simId, 'dispatch_created', { dispatchId: result.dispatchId });
@@ -506,20 +511,20 @@ export function createApiRouter(
     }
   });
 
-  router.post('/proposals/:id/reject', (req: Request, res: Response, next: NextFunction) => {
+  router.post('/proposals/:id/reject', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const id = String(req.params.id);
       const body = validateBody(rejectProposalSchema, req.body);
-      const result = rejectDispatchProposal(db, id, body.reviewedBy, body.reason);
+      const result = await rejectDispatchProposal(db, id, body.reviewedBy, body.reason);
 
-      const propRow = db
+      const propRow = await db
         .prepare('SELECT simulation_id FROM dispatch_proposals WHERE id = ?')
         .get(id) as { simulation_id: string };
       const simId = propRow.simulation_id;
 
       let pipelineResult = null;
       if (body.rerunAgents) {
-        pipelineResult = runOrchestrationPipeline(db, simId);
+        pipelineResult = await runOrchestrationPipeline(db, simId);
         if (pipelineResult.proposalsCreated.length > 0) {
           sseHub.broadcast(simId, 'proposals_created', {
             cycleId: pipelineResult.cycleId,
@@ -528,8 +533,8 @@ export function createApiRouter(
         }
       }
 
-      const sim = engine.getSimulation(simId);
-      saveAfterSnapshot(db, simId, sim.tickCount);
+      const sim = await engine.getSimulation(simId);
+      await saveAfterSnapshot(db, simId, sim.tickCount);
       sseHub.broadcast(simId, 'proposal_rejected', { ...result });
 
       res.json({ ...result, pipelineResult, isSimulated: true });
@@ -539,13 +544,13 @@ export function createApiRouter(
   });
 
   // Dispatches (including human manual dispatch override with full safety validation)
-  router.get('/dispatches', (req: Request, res: Response, next: NextFunction) => {
+  router.get('/dispatches', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const simId = resolveActiveSimulationId(
+      const simId = await resolveActiveSimulationId(
         db,
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
-      const rows = db
+      const rows = await db
         .prepare('SELECT * FROM dispatches WHERE simulation_id = ? ORDER BY created_at DESC')
         .all(simId) as Array<Record<string, unknown>>;
 
@@ -578,54 +583,74 @@ export function createApiRouter(
     }
   });
 
-  router.post('/dispatches', (req: Request, res: Response, next: NextFunction) => {
+  router.post('/dispatches', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const body = validateBody(manualDispatchSchema, req.body);
-      const simId = resolveActiveSimulationId(db, body.simulationId);
-      const ctx = loadMeshContext(db, simId, 'manual-dispatch');
-
-      const incident = ctx.incidents.find((i) => i.id === body.incidentId);
-      if (!incident) {
-        throw new HttpError(404, 'NOT_FOUND', `Incident "${body.incidentId}" not found.`);
-      }
-      if (incident.status === 'resolved' || ctx.activeDispatchIncidentIds.has(incident.id)) {
-        throw new HttpError(409, 'RESOURCE_UNAVAILABLE', `Incident "${incident.id}" is already resolved or dispatched.`);
-      }
-
-      const vehicle = ctx.vehicles.find((v) => v.id === body.vehicleId);
-      if (!vehicle) {
-        throw new HttpError(404, 'NOT_FOUND', `Vehicle "${body.vehicleId}" not found.`);
-      }
-      if (vehicle.status !== 'available') {
-        throw new HttpError(409, 'RESOURCE_UNAVAILABLE', `Vehicle "${vehicle.callsign}" is not available.`);
-      }
-
-      if (body.shelterId) {
-        const shelter = ctx.shelters.find((s) => s.id === body.shelterId);
-        if (!shelter || shelter.status === 'full' || shelter.status === 'offline') {
-          throw new HttpError(409, 'RESOURCE_UNAVAILABLE', `Target shelter "${body.shelterId}" is unavailable or full.`);
-        }
-      }
-
-      const routeEval = evaluateRouteWithAlternative({
-        fromSectorId: vehicle.currentSectorId,
-        toSectorId: incident.sectorId,
-        unitType: vehicle.unitType,
-        sectors: ctx.sectors,
-        roads: ctx.roads,
-        weather: ctx.weather,
-      });
-
-      if (!routeEval.safestRoute.isFeasible) {
-        throw new HttpError(409, 'ROUTE_BLOCKED', routeEval.safetyExplanation);
-      }
-
+      const simId = await resolveActiveSimulationId(db, body.simulationId);
       const dispatchId = `dsp-man-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
       const nowIso = new Date().toISOString();
+      const dispatch = await db.transaction(async () => {
+        const lockSuffix = db.engine === 'postgres' ? ' FOR UPDATE' : '';
+        const vehicleRow = await db
+          .prepare(`SELECT id, callsign, status FROM vehicles WHERE id = ? AND simulation_id = ?${lockSuffix}`)
+          .get(body.vehicleId, simId) as { id: string; callsign: string; status: string } | undefined;
+        if (!vehicleRow) throw new HttpError(404, 'NOT_FOUND', `Vehicle "${body.vehicleId}" not found.`);
+        if (vehicleRow.status !== 'available') {
+          throw new HttpError(409, 'RESOURCE_UNAVAILABLE', `Vehicle "${vehicleRow.callsign}" is not available.`);
+        }
 
-      db.exec('BEGIN IMMEDIATE;');
-      try {
-        db.prepare(`
+        const incidentRow = await db
+          .prepare(`SELECT id, status FROM incidents WHERE id = ? AND simulation_id = ?${lockSuffix}`)
+          .get(body.incidentId, simId) as { id: string; status: string } | undefined;
+        if (!incidentRow) throw new HttpError(404, 'NOT_FOUND', `Incident "${body.incidentId}" not found.`);
+        if (incidentRow.status === 'resolved' || incidentRow.status === 'dispatched' || incidentRow.status === 'in_progress') {
+          throw new HttpError(409, 'RESOURCE_UNAVAILABLE', `Incident "${incidentRow.id}" is already resolved or dispatched.`);
+        }
+
+        if (body.shelterId) {
+          const shelter = await db
+            .prepare(`SELECT id, status, capacity_total, occupancy_current FROM shelters WHERE id = ? AND simulation_id = ?${lockSuffix}`)
+            .get(body.shelterId, simId) as { id: string; status: string; capacity_total: number; occupancy_current: number } | undefined;
+          if (!shelter || shelter.status === 'full' || shelter.status === 'offline' || shelter.occupancy_current >= shelter.capacity_total) {
+            throw new HttpError(409, 'RESOURCE_UNAVAILABLE', `Target shelter "${body.shelterId}" is unavailable or full.`);
+          }
+        }
+
+        let ctx = await loadMeshContext(db, simId, 'manual-dispatch');
+        let incident = ctx.incidents.find((item) => item.id === body.incidentId)!;
+        let vehicle = ctx.vehicles.find((item) => item.id === body.vehicleId)!;
+        if (ctx.activeDispatchIncidentIds.has(incident.id)) {
+          throw new HttpError(409, 'RESOURCE_UNAVAILABLE', `Incident "${incident.id}" is already dispatched.`);
+        }
+        let routeEval = evaluateRouteWithAlternative({
+          fromSectorId: vehicle.currentSectorId,
+          toSectorId: incident.sectorId,
+          unitType: vehicle.unitType,
+          sectors: ctx.sectors,
+          roads: ctx.roads,
+          weather: ctx.weather,
+        });
+
+        if (db.engine === 'postgres' && routeEval.safestRoute.steps.some((step) => step.roadSegmentId !== null)) {
+          const roadIds = [...new Set(routeEval.safestRoute.steps.flatMap((step) => step.roadSegmentId ? [step.roadSegmentId] : []))].sort();
+          await db.prepare(`SELECT id FROM road_segments WHERE id IN (${roadIds.map(() => '?').join(',')}) ORDER BY id FOR UPDATE`).all(...roadIds);
+          ctx = await loadMeshContext(db, simId, 'manual-dispatch-revalidated');
+          incident = ctx.incidents.find((item) => item.id === body.incidentId)!;
+          vehicle = ctx.vehicles.find((item) => item.id === body.vehicleId)!;
+          routeEval = evaluateRouteWithAlternative({
+            fromSectorId: vehicle.currentSectorId,
+            toSectorId: incident.sectorId,
+            unitType: vehicle.unitType,
+            sectors: ctx.sectors,
+            roads: ctx.roads,
+            weather: ctx.weather,
+          });
+        }
+        if (!routeEval.safestRoute.isFeasible) {
+          throw new HttpError(409, 'ROUTE_BLOCKED', routeEval.safetyExplanation);
+        }
+
+        await db.prepare(`
           INSERT INTO dispatches (
             id, simulation_id, proposal_id, incident_id, vehicle_id, shelter_id,
             route_json, eta_min, route_risk_score, status, approved_by, created_at
@@ -643,22 +668,28 @@ export function createApiRouter(
           nowIso
         );
 
-        db.prepare(`
+        const vehicleUpdate = await db.prepare(`
           UPDATE vehicles SET status = 'en_route', assigned_incident_id = ?, route_json = ?, updated_at = ?
-          WHERE id = ?
+          WHERE id = ? AND status = 'available'
         `).run(incident.id, JSON.stringify(routeEval.safestRoute), nowIso, vehicle.id);
+        if (Number(vehicleUpdate.changes) !== 1) {
+          throw new HttpError(409, 'RESOURCE_UNAVAILABLE', `Vehicle "${vehicle.callsign}" is no longer available.`);
+        }
 
-        db.prepare(`
-          UPDATE incidents SET status = 'dispatched', updated_at = ? WHERE id = ?
+        const incidentUpdate = await db.prepare(`
+          UPDATE incidents SET status = 'dispatched', updated_at = ? WHERE id = ? AND status NOT IN ('resolved', 'dispatched', 'in_progress')
         `).run(nowIso, incident.id);
+        if (Number(incidentUpdate.changes) !== 1) {
+          throw new HttpError(409, 'RESOURCE_UNAVAILABLE', `Incident "${incident.id}" is no longer available.`);
+        }
 
-        db.prepare(`
+        await db.prepare(`
           UPDATE dispatch_proposals
           SET status = 'superseded'
           WHERE incident_id = ? AND status = 'pending_approval'
         `).run(incident.id);
 
-        db.prepare(`
+        await db.prepare(`
           INSERT INTO event_logs (id, simulation_id, level, category, message, metadata_json, is_simulated, created_at)
           VALUES (?, ?, 'info', 'human_override', ?, ?, 1, ?)
         `).run(
@@ -668,27 +699,19 @@ export function createApiRouter(
           JSON.stringify({ dispatchId, incidentId: incident.id, vehicleId: vehicle.id }),
           nowIso
         );
+        return { routeEval, vehicle };
+      });
 
-        db.exec('COMMIT;');
-      } catch (err) {
-        try {
-          db.exec('ROLLBACK;');
-        } catch {
-          // ignore
-        }
-        throw err;
-      }
-
-      const sim = engine.getSimulation(simId);
-      saveAfterSnapshot(db, simId, sim.tickCount);
+      const sim = await engine.getSimulation(simId);
+      await saveAfterSnapshot(db, simId, sim.tickCount);
 
       sseHub.broadcast(simId, 'dispatch_created', { dispatchId, manual: true });
-      sseHub.broadcast(simId, 'vehicle_moved', { vehicleId: vehicle.id, status: 'en_route' });
+      sseHub.broadcast(simId, 'vehicle_moved', { vehicleId: dispatch.vehicle.id, status: 'en_route' });
 
       res.status(201).json({
         dispatchId,
-        route: routeEval.safestRoute,
-        safetyExplanation: routeEval.safetyExplanation,
+        route: dispatch.routeEval.safestRoute,
+        safetyExplanation: dispatch.routeEval.safetyExplanation,
         isSimulated: true,
       });
     } catch (err) {
@@ -697,13 +720,13 @@ export function createApiRouter(
   });
 
   // Vehicles
-  router.get('/vehicles', (req: Request, res: Response, next: NextFunction) => {
+  router.get('/vehicles', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const simId = resolveActiveSimulationId(
+      const simId = await resolveActiveSimulationId(
         db,
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
-      const ctx = loadMeshContext(db, simId, 'read-vehicles');
+      const ctx = await loadMeshContext(db, simId, 'read-vehicles');
       res.json({ simulationId: simId, vehicles: ctx.vehicles, isSimulated: true });
     } catch (err) {
       next(safeWrap(err));
@@ -711,71 +734,74 @@ export function createApiRouter(
   });
 
   // Roads
-  router.get('/roads', (req: Request, res: Response, next: NextFunction) => {
+  router.get('/roads', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const simId = resolveActiveSimulationId(
+      const simId = await resolveActiveSimulationId(
         db,
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
-      const ctx = loadMeshContext(db, simId, 'read-roads');
+      const ctx = await loadMeshContext(db, simId, 'read-roads');
       res.json({ simulationId: simId, roads: ctx.roads, isSimulated: true });
     } catch (err) {
       next(safeWrap(err));
     }
   });
 
-  router.patch('/roads/:id', (req: Request, res: Response, next: NextFunction) => {
+  router.patch('/roads/:id', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const id = String(req.params.id);
       const body = validateBody(updateRoadSchema, req.body);
 
-      const existing = db
-        .prepare('SELECT * FROM road_segments WHERE id = ?')
-        .get(id) as Record<string, unknown> | undefined;
-      if (!existing) {
-        throw new HttpError(404, 'NOT_FOUND', `Road segment "${id}" not found.`);
-      }
-
-      const simId = String(existing.simulation_id);
       const nowIso = new Date().toISOString();
-      const nextFlood =
-        body.floodSeverity ??
-        (body.condition === 'flooded' ? Math.max(0.7, Number(existing.flood_severity)) : body.condition === 'clear' ? 0.05 : Number(existing.flood_severity));
-      const nextRisk =
-        body.envRisk ??
-        (body.condition === 'blocked' ? 0.95 : body.condition === 'clear' ? 0.1 : Number(existing.env_risk));
-      const nextReason =
-        body.blockageReason !== undefined
-          ? body.blockageReason
-          : body.condition === 'blocked'
-            ? 'Road closed by simulated hazard / operator override'
-            : body.condition === 'clear'
-              ? null
-              : (existing.blockage_reason as string | null);
+      const { simId } = await db.transaction(async () => {
+        const lockSuffix = db.engine === 'postgres' ? ' FOR UPDATE' : '';
+        const existing = await db
+          .prepare(`SELECT * FROM road_segments WHERE id = ?${lockSuffix}`)
+          .get(id) as Record<string, unknown> | undefined;
+        if (!existing) {
+          throw new HttpError(404, 'NOT_FOUND', `Road segment "${id}" not found.`);
+        }
 
-      db.prepare(`
-        UPDATE road_segments
-        SET condition = ?, flood_severity = ?, env_risk = ?, blockage_reason = ?, updated_at = ?
-        WHERE id = ?
-      `).run(body.condition, nextFlood, nextRisk, nextReason, nowIso, id);
+        const nextFlood =
+          body.floodSeverity ??
+          (body.condition === 'flooded' ? Math.max(0.7, Number(existing.flood_severity)) : body.condition === 'clear' ? 0.05 : Number(existing.flood_severity));
+        const nextRisk =
+          body.envRisk ??
+          (body.condition === 'blocked' ? 0.95 : body.condition === 'clear' ? 0.1 : Number(existing.env_risk));
+        const nextReason =
+          body.blockageReason !== undefined
+            ? body.blockageReason
+            : body.condition === 'blocked'
+              ? 'Road closed by simulated hazard / operator override'
+              : body.condition === 'clear'
+                ? null
+                : (existing.blockage_reason as string | null);
 
-      db.prepare(`
-        INSERT INTO event_logs (id, simulation_id, level, category, message, metadata_json, is_simulated, created_at)
-        VALUES (?, ?, ?, 'road', ?, ?, 1, ?)
-      `).run(
-        `evt-rd-${randomUUID().slice(0, 8)}`,
-        simId,
-        body.condition === 'blocked' ? 'critical' : 'info',
-        `Road "${String(existing.name)}" set to ${body.condition.toUpperCase()} [SIMULATED].`,
-        JSON.stringify({ roadId: id, condition: body.condition }),
-        nowIso
-      );
+        await db.prepare(`
+          UPDATE road_segments
+          SET condition = ?, flood_severity = ?, env_risk = ?, blockage_reason = ?, updated_at = ?
+          WHERE id = ?
+        `).run(body.condition, nextFlood, nextRisk, nextReason, nowIso, id);
 
-      const pipelineResult = runOrchestrationPipeline(db, simId);
-      const sim = engine.getSimulation(simId);
-      saveAfterSnapshot(db, simId, sim.tickCount);
+        await db.prepare(`
+          INSERT INTO event_logs (id, simulation_id, level, category, message, metadata_json, is_simulated, created_at)
+          VALUES (?, ?, ?, 'road', ?, ?, 1, ?)
+        `).run(
+          `evt-rd-${randomUUID().slice(0, 8)}`,
+          String(existing.simulation_id),
+          body.condition === 'blocked' ? 'critical' : 'info',
+          `Road "${String(existing.name)}" set to ${body.condition.toUpperCase()} [SIMULATED].`,
+          JSON.stringify({ roadId: id, condition: body.condition }),
+          nowIso
+        );
+        return { simId: String(existing.simulation_id) };
+      });
 
-      const ctx = loadMeshContext(db, simId, 'read-road');
+      const pipelineResult = await runOrchestrationPipeline(db, simId);
+      const sim = await engine.getSimulation(simId);
+      await saveAfterSnapshot(db, simId, sim.tickCount);
+
+      const ctx = await loadMeshContext(db, simId, 'read-road');
       const road = ctx.roads.find((r) => r.id === id);
 
       sseHub.broadcast(simId, 'road_changed', { road });
@@ -794,25 +820,25 @@ export function createApiRouter(
   });
 
   // Weather
-  router.get('/weather', (req: Request, res: Response, next: NextFunction) => {
+  router.get('/weather', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const simId = resolveActiveSimulationId(
+      const simId = await resolveActiveSimulationId(
         db,
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
-      const ctx = loadMeshContext(db, simId, 'read-weather');
+      const ctx = await loadMeshContext(db, simId, 'read-weather');
       res.json({ simulationId: simId, weather: ctx.weather, isSimulated: true });
     } catch (err) {
       next(safeWrap(err));
     }
   });
 
-  router.post('/weather/override', (req: Request, res: Response, next: NextFunction) => {
+  router.post('/weather/override', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const body = validateBody(weatherOverrideSchema, req.body);
-      const simId = resolveActiveSimulationId(db, body.simulationId);
+      const simId = await resolveActiveSimulationId(db, body.simulationId);
 
-      const wx = db
+      const wx = await db
         .prepare('SELECT id FROM weather_snapshots WHERE simulation_id = ? AND sector_id = ?')
         .get(simId, body.sectorId) as { id: string } | undefined;
 
@@ -832,38 +858,40 @@ export function createApiRouter(
       );
 
       const nowIso = new Date().toISOString();
-      db.prepare(`
-        UPDATE weather_snapshots
-        SET condition = ?, wind_kph = ?, rainfall_mm_hr = ?, flood_depth_m = ?,
-            visibility_km = ?, severity_index = ?, recorded_at = ?
-        WHERE id = ?
-      `).run(
-        body.condition,
-        body.windKph,
-        body.rainfallMmHr,
-        body.floodDepthM,
-        body.visibilityKm,
-        severityIndex,
-        nowIso,
-        wx.id
-      );
+      await db.transaction(async () => {
+        await db.prepare(`
+          UPDATE weather_snapshots
+          SET condition = ?, wind_kph = ?, rainfall_mm_hr = ?, flood_depth_m = ?,
+              visibility_km = ?, severity_index = ?, recorded_at = ?
+          WHERE id = ?
+        `).run(
+          body.condition,
+          body.windKph,
+          body.rainfallMmHr,
+          body.floodDepthM,
+          body.visibilityKm,
+          severityIndex,
+          nowIso,
+          wx.id
+        );
 
-      db.prepare(`
-        INSERT INTO event_logs (id, simulation_id, level, category, message, metadata_json, is_simulated, created_at)
-        VALUES (?, ?, 'warn', 'weather', ?, ?, 1, ?)
-      `).run(
-        `evt-wx-${randomUUID().slice(0, 8)}`,
-        simId,
-        `Simulated weather override in ${body.sectorId}: ${body.condition} (wind ${body.windKph} km/h, flood ${body.floodDepthM} m) [SIMULATED].`,
-        JSON.stringify({ sectorId: body.sectorId, severityIndex }),
-        nowIso
-      );
+        await db.prepare(`
+          INSERT INTO event_logs (id, simulation_id, level, category, message, metadata_json, is_simulated, created_at)
+          VALUES (?, ?, 'warn', 'weather', ?, ?, 1, ?)
+        `).run(
+          `evt-wx-${randomUUID().slice(0, 8)}`,
+          simId,
+          `Simulated weather override in ${body.sectorId}: ${body.condition} (wind ${body.windKph} km/h, flood ${body.floodDepthM} m) [SIMULATED].`,
+          JSON.stringify({ sectorId: body.sectorId, severityIndex }),
+          nowIso
+        );
+      });
 
-      const pipelineResult = runOrchestrationPipeline(db, simId);
-      const sim = engine.getSimulation(simId);
-      saveAfterSnapshot(db, simId, sim.tickCount);
+      const pipelineResult = await runOrchestrationPipeline(db, simId);
+      const sim = await engine.getSimulation(simId);
+      await saveAfterSnapshot(db, simId, sim.tickCount);
 
-      const ctx = loadMeshContext(db, simId, 'read-weather-updated');
+      const ctx = await loadMeshContext(db, simId, 'read-weather-updated');
       const updatedWeather = ctx.weather.find((w) => w.sectorId === body.sectorId);
       const updatedSector = ctx.sectors.find((s) => s.id === body.sectorId);
 
@@ -886,25 +914,25 @@ export function createApiRouter(
   });
 
   // Shelters & Supplies
-  router.get('/shelters', (req: Request, res: Response, next: NextFunction) => {
+  router.get('/shelters', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const simId = resolveActiveSimulationId(
+      const simId = await resolveActiveSimulationId(
         db,
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
-      const ctx = loadMeshContext(db, simId, 'read-shelters');
+      const ctx = await loadMeshContext(db, simId, 'read-shelters');
       res.json({ simulationId: simId, shelters: ctx.shelters, isSimulated: true });
     } catch (err) {
       next(safeWrap(err));
     }
   });
 
-  router.patch('/shelters/:id', (req: Request, res: Response, next: NextFunction) => {
+  router.patch('/shelters/:id', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const id = String(req.params.id);
       const body = validateBody(updateShelterSchema, req.body);
 
-      const existing = db
+      const existing = await db
         .prepare('SELECT * FROM shelters WHERE id = ?')
         .get(id) as Record<string, unknown> | undefined;
       if (!existing) {
@@ -936,17 +964,17 @@ export function createApiRouter(
               : 'open');
 
       const nowIso = new Date().toISOString();
-      db.prepare(`
+      await db.prepare(`
         UPDATE shelters
         SET occupancy_current = ?, medical_beds_used = ?, water_pct = ?, power_pct = ?, status = ?, updated_at = ?
         WHERE id = ?
       `).run(nextOcc, nextMedUsed, nextWater, nextPower, derivedStatus, nowIso, id);
 
       const simId = String(existing.simulation_id);
-      const sim = engine.getSimulation(simId);
-      saveAfterSnapshot(db, simId, sim.tickCount);
+      const sim = await engine.getSimulation(simId);
+      await saveAfterSnapshot(db, simId, sim.tickCount);
 
-      const ctx = loadMeshContext(db, simId, 'read-shelter');
+      const ctx = await loadMeshContext(db, simId, 'read-shelter');
       const shelter = ctx.shelters.find((s) => s.id === id);
 
       sseHub.broadcast(simId, 'shelter_updated', { shelter });
@@ -956,23 +984,23 @@ export function createApiRouter(
     }
   });
 
-  router.get('/supplies', (req: Request, res: Response, next: NextFunction) => {
+  router.get('/supplies', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const simId = resolveActiveSimulationId(
+      const simId = await resolveActiveSimulationId(
         db,
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
-      const ctx = loadMeshContext(db, simId, 'read-supplies');
+      const ctx = await loadMeshContext(db, simId, 'read-supplies');
       res.json({ simulationId: simId, depots: ctx.depots, isSimulated: true });
     } catch (err) {
       next(safeWrap(err));
     }
   });
 
-  router.post('/supplies/allocate', (req: Request, res: Response, next: NextFunction) => {
+  router.post('/supplies/allocate', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const body = validateBody(allocateSupplySchema, req.body);
-      const simId = resolveActiveSimulationId(db, body.simulationId);
+      const simId = await resolveActiveSimulationId(db, body.simulationId);
 
       if (body.foodUnits + body.waterUnits + body.medicalKits + body.generatorUnits === 0) {
         throw new HttpError(400, 'VALIDATION_ERROR', 'At least one supply quantity must be greater than zero.');
@@ -980,17 +1008,17 @@ export function createApiRouter(
 
       const nowIso = new Date().toISOString();
 
-      db.exec('BEGIN IMMEDIATE;');
-      try {
-        const depot = db
-          .prepare('SELECT * FROM supply_depots WHERE id = ? AND simulation_id = ?')
+      await db.transaction(async () => {
+        const lockSuffix = db.engine === 'postgres' ? ' FOR UPDATE' : '';
+        const depot = await db
+          .prepare(`SELECT * FROM supply_depots WHERE id = ? AND simulation_id = ?${lockSuffix}`)
           .get(body.depotId, simId) as Record<string, unknown> | undefined;
         if (!depot) {
           throw new HttpError(404, 'NOT_FOUND', `Supply depot "${body.depotId}" not found.`);
         }
 
-        const shelter = db
-          .prepare('SELECT * FROM shelters WHERE id = ? AND simulation_id = ?')
+        const shelter = await db
+          .prepare(`SELECT * FROM shelters WHERE id = ? AND simulation_id = ?${lockSuffix}`)
           .get(body.targetShelterId, simId) as Record<string, unknown> | undefined;
         if (!shelter) {
           throw new HttpError(404, 'NOT_FOUND', `Target shelter "${body.targetShelterId}" not found.`);
@@ -1005,7 +1033,7 @@ export function createApiRouter(
           throw new HttpError(409, 'INSUFFICIENT_STOCK', `Depot "${String(depot.name)}" has insufficient supply inventory.`);
         }
 
-        db.prepare(`
+        await db.prepare(`
           UPDATE supply_depots
           SET food_units = food_units - ?,
               water_units = water_units - ?,
@@ -1018,11 +1046,11 @@ export function createApiRouter(
         const nextWaterPct = Math.min(100, Number(shelter.water_pct) + Math.round(body.waterUnits / 25));
         const nextPowerPct = Math.min(100, Number(shelter.power_pct) + body.generatorUnits * 20);
 
-        db.prepare(`
+        await db.prepare(`
           UPDATE shelters SET water_pct = ?, power_pct = ?, updated_at = ? WHERE id = ?
         `).run(nextWaterPct, nextPowerPct, nowIso, body.targetShelterId);
 
-        db.prepare(`
+        await db.prepare(`
           INSERT INTO event_logs (id, simulation_id, level, category, message, metadata_json, is_simulated, created_at)
           VALUES (?, ?, 'info', 'supply', ?, ?, 1, ?)
         `).run(
@@ -1033,17 +1061,9 @@ export function createApiRouter(
           nowIso
         );
 
-        db.exec('COMMIT;');
-      } catch (err) {
-        try {
-          db.exec('ROLLBACK;');
-        } catch {
-          // ignore
-        }
-        throw err;
-      }
+      });
 
-      const ctx = loadMeshContext(db, simId, 'read-allocated');
+      const ctx = await loadMeshContext(db, simId, 'read-allocated');
       const updatedDepot = ctx.depots.find((d) => d.id === body.depotId);
       const updatedShelter = ctx.shelters.find((s) => s.id === body.targetShelterId);
 
@@ -1057,16 +1077,16 @@ export function createApiRouter(
   });
 
   // Agents & Action Plans
-  router.get('/agents/decisions', (req: Request, res: Response, next: NextFunction) => {
+  router.get('/agents/decisions', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const simId = resolveActiveSimulationId(
+      const simId = await resolveActiveSimulationId(
         db,
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
       const agentName = typeof req.query.agentName === 'string' ? req.query.agentName : undefined;
       const limit = parseLimit(req.query.limit, 50, 200);
 
-      const rows = (
+      const rows = await (
         agentName
           ? db
               .prepare(
@@ -1103,14 +1123,14 @@ export function createApiRouter(
     }
   });
 
-  router.get('/agents/action-plans', (req: Request, res: Response, next: NextFunction) => {
+  router.get('/agents/action-plans', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const simId = resolveActiveSimulationId(
+      const simId = await resolveActiveSimulationId(
         db,
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
       const limit = parseLimit(req.query.limit, 20, 100);
-      const rows = db
+      const rows = await db
         .prepare('SELECT * FROM action_plans WHERE simulation_id = ? ORDER BY created_at DESC LIMIT ?')
         .all(simId, limit) as Array<Record<string, unknown>>;
 
@@ -1135,14 +1155,14 @@ export function createApiRouter(
     }
   });
 
-  router.post('/agents/run-cycle', (req: Request, res: Response, next: NextFunction) => {
+  router.post('/agents/run-cycle', async (req: Request, res: Response, next: NextFunction) => {
     try {
       const body = validateBody(runCycleSchema, req.body ?? {});
-      const simId = resolveActiveSimulationId(db, body.simulationId);
-      const result = runOrchestrationPipeline(db, simId);
+      const simId = await resolveActiveSimulationId(db, body.simulationId);
+      const result = await runOrchestrationPipeline(db, simId);
 
-      const sim = engine.getSimulation(simId);
-      saveAfterSnapshot(db, simId, sim.tickCount);
+      const sim = await engine.getSimulation(simId);
+      await saveAfterSnapshot(db, simId, sim.tickCount);
 
       if (result.proposalsCreated.length > 0) {
         sseHub.broadcast(simId, 'proposals_created', {
@@ -1163,29 +1183,29 @@ export function createApiRouter(
   });
 
   // Analytics Comparison
-  router.get('/analytics/comparison', (req: Request, res: Response, next: NextFunction) => {
+  router.get('/analytics/comparison', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const simId = resolveActiveSimulationId(
+      const simId = await resolveActiveSimulationId(
         db,
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
-      res.json(getAnalyticsComparison(db, simId));
+      res.json(await getAnalyticsComparison(db, simId));
     } catch (err) {
       next(safeWrap(err));
     }
   });
 
   // Events
-  router.get('/events', (req: Request, res: Response, next: NextFunction) => {
+  router.get('/events', async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const simId = resolveActiveSimulationId(
+      const simId = await resolveActiveSimulationId(
         db,
         typeof req.query.simulationId === 'string' ? req.query.simulationId : undefined
       );
       const level = typeof req.query.level === 'string' ? req.query.level : undefined;
       const limit = parseLimit(req.query.limit, 50, 200);
 
-      const rows = (
+      const rows = await (
         level
           ? db
               .prepare(

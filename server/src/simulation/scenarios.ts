@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { SqlDatabase } from '../db/database.js';
 import { randomUUID } from 'node:crypto';
 import type { ScenarioType } from '@reliefmesh/shared';
 
@@ -197,12 +197,12 @@ export function getScenarioDefaultName(scenarioType: ScenarioType): string {
   return SCENARIOS[scenarioType].defaultName;
 }
 
-export function seedScenarioRecords(
-  db: DatabaseSync,
+export async function seedScenarioRecords(
+  db: SqlDatabase,
   simulationId: string,
   scenarioType: ScenarioType,
   options: { useRawIds?: boolean } = {}
-): void {
+): Promise<void> {
   const template = SCENARIOS[scenarioType];
   const raw = options.useRawIds ?? false;
   const sid = (id: string) => scopeId(simulationId, id, raw);
@@ -214,7 +214,7 @@ export function seedScenarioRecords(
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
   `);
   for (const s of template.sectors) {
-    insertSector.run(sid(s[0]), simulationId, s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]);
+    await insertSector.run(sid(s[0]), simulationId, s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]);
   }
 
   const insertRoad = db.prepare(`
@@ -224,7 +224,7 @@ export function seedScenarioRecords(
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
   `);
   for (const r of template.roads) {
-    insertRoad.run(sid(r[0]), simulationId, sid(r[1]), sid(r[2]), r[3], r[4], r[5], r[6], r[7], r[8]);
+    await insertRoad.run(sid(r[0]), simulationId, sid(r[1]), sid(r[2]), r[3], r[4], r[5], r[6], r[7], r[8]);
   }
 
   const insertVehicle = db.prepare(`
@@ -234,7 +234,7 @@ export function seedScenarioRecords(
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
   `);
   for (const v of template.vehicles) {
-    insertVehicle.run(sid(v[0]), simulationId, v[1], v[2], v[3], sid(v[4]), v[5], v[6], v[7], v[8]);
+    await insertVehicle.run(sid(v[0]), simulationId, v[1], v[2], v[3], sid(v[4]), v[5], v[6], v[7], v[8]);
   }
 
   const insertShelter = db.prepare(`
@@ -245,7 +245,7 @@ export function seedScenarioRecords(
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   for (const sh of template.shelters) {
-    insertShelter.run(
+    await insertShelter.run(
       sid(sh[0]),
       simulationId,
       sid(sh[1]),
@@ -268,7 +268,7 @@ export function seedScenarioRecords(
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
   for (const d of template.depots) {
-    insertDepot.run(sid(d[0]), simulationId, sid(d[1]), d[2], d[3], d[4], d[5], d[6]);
+    await insertDepot.run(sid(d[0]), simulationId, sid(d[1]), d[2], d[3], d[4], d[5], d[6]);
   }
 
   const insertWeather = db.prepare(`
@@ -278,7 +278,7 @@ export function seedScenarioRecords(
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
   `);
   for (const w of template.weather) {
-    insertWeather.run(sid(w[0]), simulationId, sid(w[1]), w[2], w[3], w[4], w[5], w[6], w[7]);
+    await insertWeather.run(sid(w[0]), simulationId, sid(w[1]), w[2], w[3], w[4], w[5], w[6], w[7]);
   }
 
   const insertIncident = db.prepare(`
@@ -288,7 +288,7 @@ export function seedScenarioRecords(
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   for (const inc of template.incidents) {
-    insertIncident.run(
+    await insertIncident.run(
       sid(inc[0]),
       simulationId,
       sid(inc[1]),
@@ -309,7 +309,7 @@ export function seedScenarioRecords(
   const totalOcc = template.shelters.reduce((sum, sh) => sum + sh[5], 0);
   const initialShelterOccPct = totalCap > 0 ? Math.round((totalOcc / totalCap) * 1000) / 10 : 0;
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO intervention_snapshots (
       id, simulation_id, snapshot_type, tick_count,
       avg_eta_min, on_time_pct, supply_utilization_pct, supplies_delivered,
@@ -326,7 +326,7 @@ export function seedScenarioRecords(
     template.incidents.length
   );
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO event_logs (id, simulation_id, level, category, message, metadata_json, is_simulated)
     VALUES (?, ?, 'info', 'simulation', ?, ?, 1)
   `).run(
@@ -337,76 +337,58 @@ export function seedScenarioRecords(
   );
 }
 
-export function createSimulationFromScenario(
-  db: DatabaseSync,
+export async function createSimulationFromScenario(
+  db: SqlDatabase,
   scenarioType: ScenarioType,
   customName?: string
-): string {
+): Promise<string> {
   const simulationId = `sim-${scenarioType}-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
   const name = customName?.trim() || getScenarioDefaultName(scenarioType);
 
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    db.prepare(`
+  await db.transaction(async () => {
+    await db.prepare(`
       INSERT INTO simulations (id, name, scenario_type, status, tick_count, speed_multiplier, baseline_captured_at)
       VALUES (?, ?, ?, 'idle', 0, 1, datetime('now'))
     `).run(simulationId, name, scenarioType);
 
-    seedScenarioRecords(db, simulationId, scenarioType, { useRawIds: false });
-    db.exec('COMMIT;');
-    return simulationId;
-  } catch (error) {
-    try {
-      db.exec('ROLLBACK;');
-    } catch {
-      // ignore
-    }
-    throw error;
-  }
+    await seedScenarioRecords(db, simulationId, scenarioType, { useRawIds: false });
+  });
+  return simulationId;
 }
 
-export function resetSimulationScenario(db: DatabaseSync, simulationId: string): void {
-  const sim = db
-    .prepare('SELECT id, scenario_type FROM simulations WHERE id = ?')
-    .get(simulationId) as { id: string; scenario_type: ScenarioType } | undefined;
+export async function resetSimulationScenario(db: SqlDatabase, simulationId: string): Promise<void> {
+  await db.transaction(async () => {
+    const lockSuffix = db.engine === 'postgres' ? ' FOR UPDATE' : '';
+    const sim = await db
+      .prepare(`SELECT id, scenario_type FROM simulations WHERE id = ?${lockSuffix}`)
+      .get(simulationId) as { id: string; scenario_type: ScenarioType } | undefined;
 
-  if (!sim) {
-    throw new Error(`Simulation "${simulationId}" not found.`);
-  }
+    if (!sim) {
+      throw new Error(`Simulation "${simulationId}" not found.`);
+    }
 
-  const useRawIds = simulationId === 'sim-coastal-cyclone-01';
-
-  db.exec('BEGIN IMMEDIATE;');
-  try {
+    const useRawIds = simulationId === 'sim-coastal-cyclone-01';
     // Delete dependent records cleanly in FK-safe order
-    db.prepare('DELETE FROM dispatches WHERE simulation_id = ?').run(simulationId);
-    db.prepare('DELETE FROM dispatch_proposals WHERE simulation_id = ?').run(simulationId);
-    db.prepare('DELETE FROM action_plans WHERE simulation_id = ?').run(simulationId);
-    db.prepare('DELETE FROM agent_decisions WHERE simulation_id = ?').run(simulationId);
-    db.prepare('DELETE FROM event_logs WHERE simulation_id = ?').run(simulationId);
-    db.prepare('DELETE FROM intervention_snapshots WHERE simulation_id = ?').run(simulationId);
-    db.prepare('DELETE FROM incidents WHERE simulation_id = ?').run(simulationId);
-    db.prepare('DELETE FROM weather_snapshots WHERE simulation_id = ?').run(simulationId);
-    db.prepare('DELETE FROM vehicles WHERE simulation_id = ?').run(simulationId);
-    db.prepare('DELETE FROM road_segments WHERE simulation_id = ?').run(simulationId);
-    db.prepare('DELETE FROM shelters WHERE simulation_id = ?').run(simulationId);
-    db.prepare('DELETE FROM supply_depots WHERE simulation_id = ?').run(simulationId);
-    db.prepare('DELETE FROM sectors WHERE simulation_id = ?').run(simulationId);
+    await db.prepare('DELETE FROM dispatches WHERE simulation_id = ?').run(simulationId);
+    await db.prepare('DELETE FROM dispatch_proposals WHERE simulation_id = ?').run(simulationId);
+    await db.prepare('DELETE FROM action_plans WHERE simulation_id = ?').run(simulationId);
+    await db.prepare('DELETE FROM agent_decisions WHERE simulation_id = ?').run(simulationId);
+    await db.prepare('DELETE FROM event_logs WHERE simulation_id = ?').run(simulationId);
+    await db.prepare('DELETE FROM intervention_snapshots WHERE simulation_id = ?').run(simulationId);
+    await db.prepare('DELETE FROM incidents WHERE simulation_id = ?').run(simulationId);
+    await db.prepare('DELETE FROM weather_snapshots WHERE simulation_id = ?').run(simulationId);
+    await db.prepare('DELETE FROM vehicles WHERE simulation_id = ?').run(simulationId);
+    await db.prepare('DELETE FROM road_segments WHERE simulation_id = ?').run(simulationId);
+    await db.prepare('DELETE FROM shelters WHERE simulation_id = ?').run(simulationId);
+    await db.prepare('DELETE FROM supply_depots WHERE simulation_id = ?').run(simulationId);
+    await db.prepare('DELETE FROM sectors WHERE simulation_id = ?').run(simulationId);
 
-    db.prepare(`
+    await db.prepare(`
       UPDATE simulations
       SET status = 'idle', tick_count = 0, speed_multiplier = 1, baseline_captured_at = datetime('now'), updated_at = datetime('now')
       WHERE id = ?
     `).run(simulationId);
 
-    seedScenarioRecords(db, simulationId, sim.scenario_type, { useRawIds });
-    db.exec('COMMIT;');
-  } catch (error) {
-    try {
-      db.exec('ROLLBACK;');
-    } catch {
-      // ignore
-    }
-    throw error;
-  }
+    await seedScenarioRecords(db, simulationId, sim.scenario_type, { useRawIds });
+  });
 }

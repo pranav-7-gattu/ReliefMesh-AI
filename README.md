@@ -15,12 +15,12 @@ During rapid-onset disasters (cyclones, earthquakes, flash floods), emergency op
 
 ## Solution
 
-ReliefMesh AI structures response coordination as a transparent, human-supervised multi-agent pipeline backed by relational state (`node:sqlite`) and real-time Server-Sent Events (`/api/stream`):
+ReliefMesh AI structures response coordination as a transparent, human-supervised multi-agent pipeline backed by relational state (PostgreSQL or local `node:sqlite`) and real-time Server-Sent Events (`/api/stream`):
 
 - **Transparent Weighted Priority & Fairness:** Scores incidents across severity, affected population, vulnerable population, wait-time escalation, and resource fit—with an anti-starvation fairness boost for smaller or comms-degraded sectors.
 - **Risk-Aware Routing:** Runs Dijkstra's algorithm over the sector road graph using condition multipliers, flood severity, and environmental risk while strictly excluding `blocked` corridors for ground units and supporting `boat` (flood-capable) and `drone` (aerial corridor) routing.
 - **Human-in-the-Loop Safety Gate:** The six agents **never** auto-dispatch vehicles. They stage `pending_approval` proposals with route safety explanations; a human dispatcher must explicitly approve (with atomic live revalidation) or reject each proposal.
-- **Measured Before-vs-After Impact:** Captures a baseline snapshot at scenario initialization and continuously computes live operational metrics from SQLite records.
+- **Measured Before-vs-After Impact:** Captures a baseline snapshot at scenario initialization and continuously computes live operational metrics from database records.
 
 ---
 
@@ -33,7 +33,7 @@ flowchart LR
     SIM["Simulation Tick Engine\n(Weather, Roads, Vehicle Motion, Clock)"]
     MESH["6-Agent Orchestration Pipeline\n(Priority -> Hazard -> Routing -> Dispatch -> Shelter -> Coordination)"]
     GATE["Human Approval Gate\n(Atomic Revalidation & Dispatch Creation)"]
-    DB["SQLite via node:sqlite (WAL + FK)"]
+    DB["PostgreSQL (DATABASE_URL) or SQLite (local fallback)"]
 
     UI <-->|"JSON REST + SSE"| API
     API --> SIM
@@ -57,7 +57,7 @@ flowchart LR
 
 ## Features & Application Pages
 
-1. **Command Centre:** Live KPIs computed from SQLite, active scenario & simulated clock, P1/road alerts, latest Action Plan, recent agent decisions, and event feed.
+1. **Command Centre:** Live KPIs computed from persisted records, active scenario & simulated clock, P1/road alerts, latest Action Plan, recent agent decisions, and event feed.
 2. **Live Tactical Map:** Interactive SVG sector map with pan/zoom, 8 toggleable layers (`sectors`, `weather`, `roads`, `routes`, `vehicles`, `incidents`, `shelters`, `depots`), distinct vehicle symbols, safe vs risky vs blocked route overlays, and click/keyboard inspection panel.
 3. **Incident Management:** Priority-ranked queue, expandable 5-factor score breakdown bars, filters, status updates, and SOS submission form.
 4. **Fleet & Dispatch:** Human approval queue with confirmation modals (approve or reject with required reason), AI reasoning, route safety notes, fleet telemetry table, active dispatches, and manual dispatch override.
@@ -72,7 +72,7 @@ flowchart LR
 
 - **Runtime:** Node.js `>= 22.14.0`
 - **Language:** TypeScript (`shared/`, `server/`, `client/` npm workspaces)
-- **Backend:** Express 4, Zod validation, Server-Sent Events (`SSE`), `node:sqlite` (`DatabaseSync` with WAL mode & foreign keys enforced)
+- **Backend:** Express 4, Zod validation, Server-Sent Events (`SSE`), PostgreSQL (`pg`) or `node:sqlite` (`DatabaseSync` with WAL mode & foreign keys enforced)
 - **Frontend:** React 19, Vite 6, custom CSS design system, inline SVG icons, SVG tactical map, and SVG charts (zero external charting, mapping, or icon libraries)
 - **Testing:** Node.js native test runner (`node --test`), `react-dom/server` render suite, and headless browser CDP verification
 
@@ -95,7 +95,12 @@ Copy `.env.example` to `.env` if you want to customize ports or database paths. 
 cp .env.example .env
 ```
 
-### 3. Initialize & Verify SQLite Database
+### 3. Initialize & Verify the Database
+
+Set `DATABASE_URL` to a PostgreSQL connection string to use PostgreSQL. With no `DATABASE_URL`, the server uses `DATABASE_PATH` or `server/data/reliefmesh.sqlite`. Tests explicitly use `:memory:` SQLite. The database initializer applies the ordered schema migrations and seeds the default scenario only when no simulations exist; it does not import rows from the local SQLite database.
+
+Keep database credentials in environment variables; never commit them. `npm run db:init` creates/updates the schema and may seed a newly selected database. `npm run db:verify` reports schema and row counts.
+
 ```bash
 npm run db:init
 npm run db:verify
@@ -145,7 +150,7 @@ npm run typecheck
 # Full workspace production build
 npm run build
 
-# SQLite WAL, foreign-key, and integrity verification
+# Database schema, row-count, and integrity verification
 npm run db:verify
 ```
 

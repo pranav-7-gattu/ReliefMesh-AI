@@ -16,8 +16,8 @@ import {
   runShelterAgent,
 } from '../index.js';
 
-function createTestDb() {
-  const ctx = initializeDatabase(':memory:');
+async function createTestDb() {
+  const ctx = await initializeDatabase(':memory:');
   return ctx;
 }
 
@@ -191,8 +191,8 @@ describe('Phase 2: Six-Agent Pipeline & Core Algorithms', () => {
     assert.equal(droneAerial.steps[0]?.condition, 'aerial');
   });
 
-  it('4. HazardAgent updates sector hazard levels & road risk from simulated weather', () => {
-    const { db, defaultSimulationId } = createTestDb();
+  it('4. HazardAgent updates sector hazard levels & road risk from simulated weather', async () => {
+    const { db, defaultSimulationId } = await createTestDb();
     try {
       db.prepare(`
         UPDATE weather_snapshots
@@ -200,7 +200,7 @@ describe('Phase 2: Six-Agent Pipeline & Core Algorithms', () => {
         WHERE simulation_id = ? AND sector_id = 'sec-c2'
       `).run(defaultSimulationId);
 
-      const ctx = loadMeshContext(db, defaultSimulationId, 'cyc-wx-test');
+      const ctx = await loadMeshContext(db, defaultSimulationId, 'cyc-wx-test');
       runHazardAgent(ctx);
 
       const secC2 = ctx.sectors.find((s) => s.id === 'sec-c2')!;
@@ -213,15 +213,15 @@ describe('Phase 2: Six-Agent Pipeline & Core Algorithms', () => {
     }
   });
 
-  it('5. ShelterAgent detects overcrowded shelters, recommends alternatives, and flags supply reallocations', () => {
-    const { db, defaultSimulationId } = createTestDb();
+  it('5. ShelterAgent detects overcrowded shelters, recommends alternatives, and flags supply reallocations', async () => {
+    const { db, defaultSimulationId } = await createTestDb();
     try {
       // Make shl-01 full (450/450) and low water (30%), keep shl-02 open (145/600)
       db.prepare(`
         UPDATE shelters SET occupancy_current = 450, water_pct = 30, power_pct = 40 WHERE id = 'shl-01'
       `).run();
 
-      const ctx = loadMeshContext(db, defaultSimulationId, 'cyc-shelter-test');
+      const ctx = await loadMeshContext(db, defaultSimulationId, 'cyc-shelter-test');
       ctx.candidateProposals.push({
         incidentId: 'inc-02',
         vehicleId: 'veh-01',
@@ -256,8 +256,8 @@ describe('Phase 2: Six-Agent Pipeline & Core Algorithms', () => {
     }
   });
 
-  it('6. DispatchAgent & CoordinationAgent resolve competing vehicle claims fairly without duplicate assignments', () => {
-    const { db, defaultSimulationId } = createTestDb();
+  it('6. DispatchAgent & CoordinationAgent resolve competing vehicle claims fairly without duplicate assignments', async () => {
+    const { db, defaultSimulationId } = await createTestDb();
     try {
       // Leave only ONE medical-capable unit (veh-01 ambulance) and ONE backup rescue_truck (veh-03) available; mark others maintenance
       db.prepare(`
@@ -274,7 +274,7 @@ describe('Phase 2: Six-Agent Pipeline & Core Algorithms', () => {
       // Resolve inc-01 and inc-03 so test isolates inc-02 vs inc-04 contention
       db.prepare(`UPDATE incidents SET status = 'resolved' WHERE id IN ('inc-01', 'inc-03')`).run();
 
-      const result = runOrchestrationPipeline(db, defaultSimulationId);
+      const result = await runOrchestrationPipeline(db, defaultSimulationId);
 
       assert.equal(result.proposalsCreated.length, 2);
       const vehicleIds = result.proposalsCreated.map((p) => p.vehicleId);
@@ -293,10 +293,10 @@ describe('Phase 2: Six-Agent Pipeline & Core Algorithms', () => {
     }
   });
 
-  it('7. Full six-agent pipeline creates pending_approval proposals (never auto-dispatches) and is idempotent across cycles', () => {
-    const { db, defaultSimulationId } = createTestDb();
+  it('7. Full six-agent pipeline creates pending_approval proposals (never auto-dispatches) and is idempotent across cycles', async () => {
+    const { db, defaultSimulationId } = await createTestDb();
     try {
-      const run1 = runOrchestrationPipeline(db, defaultSimulationId);
+      const run1 = await runOrchestrationPipeline(db, defaultSimulationId);
 
       assert.ok(run1.proposalsCreated.length >= 3);
       assert.ok(run1.decisionsCount >= 6);
@@ -315,7 +315,7 @@ describe('Phase 2: Six-Agent Pipeline & Core Algorithms', () => {
       assert.ok(pendingRows.every((r) => r.status === 'pending_approval'));
 
       // Run a second cycle immediately: must NOT create duplicate proposals
-      const run2 = runOrchestrationPipeline(db, defaultSimulationId);
+      const run2 = await runOrchestrationPipeline(db, defaultSimulationId);
       assert.equal(run2.proposalsCreated.length, 0, 'Repeated cycle must not duplicate pending proposals');
 
       // Block a road used by one of the pending proposals and run cycle 3 -> stale proposal expires & reroutes
@@ -323,7 +323,7 @@ describe('Phase 2: Six-Agent Pipeline & Core Algorithms', () => {
       if (propWithSteps) {
         const usedRoadId = propWithSteps.selectedRoute.steps.find((s) => s.roadSegmentId !== null)!.roadSegmentId!;
         db.prepare("UPDATE road_segments SET condition = 'blocked', blockage_reason = 'Test collapse' WHERE id = ?").run(usedRoadId);
-        const run3 = runOrchestrationPipeline(db, defaultSimulationId);
+        const run3 = await runOrchestrationPipeline(db, defaultSimulationId);
         assert.ok(run3.expiredProposalIds.includes(propWithSteps.id));
       }
     } finally {
@@ -331,10 +331,10 @@ describe('Phase 2: Six-Agent Pipeline & Core Algorithms', () => {
     }
   });
 
-  it('8. Human approval gate enforces approve/reject workflow, inventory deduction, and stale-route protection', () => {
-    const { db, defaultSimulationId } = createTestDb();
+  it('8. Human approval gate enforces approve/reject workflow, inventory deduction, and stale-route protection', async () => {
+    const { db, defaultSimulationId } = await createTestDb();
     try {
-      const run1 = runOrchestrationPipeline(db, defaultSimulationId);
+      const run1 = await runOrchestrationPipeline(db, defaultSimulationId);
       const medicalProposal = run1.proposalsCreated.find((p) => p.incidentId === 'inc-02')!;
       const rescueProposal = run1.proposalsCreated.find((p) => p.incidentId === 'inc-01')!;
       assert.ok(medicalProposal);
@@ -350,7 +350,7 @@ describe('Phase 2: Six-Agent Pipeline & Core Algorithms', () => {
         : null;
 
       // Human approves medicalProposal
-      const approval = approveDispatchProposal(db, medicalProposal.id, 'commander_rajeev');
+      const approval = await approveDispatchProposal(db, medicalProposal.id, 'commander_rajeev');
       assert.equal(approval.status, 'approved');
 
       const dispatchRow = db
@@ -374,13 +374,13 @@ describe('Phase 2: Six-Agent Pipeline & Core Algorithms', () => {
       }
 
       // Approving same proposal twice must throw INVALID_STATUS
-      assert.throws(
+      await assert.rejects(
         () => approveDispatchProposal(db, medicalProposal.id),
         (err: unknown) => err instanceof ApprovalGateError && err.code === 'INVALID_STATUS'
       );
 
       // Human rejects rescueProposal
-      const rejection = rejectDispatchProposal(
+      const rejection = await rejectDispatchProposal(
         db,
         rescueProposal.id,
         'commander_rajeev',
@@ -389,7 +389,7 @@ describe('Phase 2: Six-Agent Pipeline & Core Algorithms', () => {
       assert.equal(rejection.status, 'rejected');
 
       // Next orchestration cycle must NOT repeat the rejected (incidentId, vehicleId) pairing
-      const runAfterReject = runOrchestrationPipeline(db, defaultSimulationId);
+      const runAfterReject = await runOrchestrationPipeline(db, defaultSimulationId);
       const repeatedSamePair = runAfterReject.proposalsCreated.find(
         (p) => p.incidentId === rescueProposal.incidentId && p.vehicleId === rescueProposal.vehicleId
       );
@@ -402,10 +402,14 @@ describe('Phase 2: Six-Agent Pipeline & Core Algorithms', () => {
       if (nextProposal) {
         const roadId = nextProposal.selectedRoute.steps.find((s) => s.roadSegmentId !== null)!.roadSegmentId!;
         db.prepare("UPDATE road_segments SET condition = 'blocked' WHERE id = ?").run(roadId);
-        assert.throws(
+        await assert.rejects(
           () => approveDispatchProposal(db, nextProposal.id),
           (err: unknown) => err instanceof ApprovalGateError && err.code === 'ROUTE_BLOCKED'
         );
+        const staleProposal = db
+          .prepare('SELECT status FROM dispatch_proposals WHERE id = ?')
+          .get(nextProposal.id) as { status: string };
+        assert.equal(staleProposal.status, 'expired');
       }
     } finally {
       db.close();

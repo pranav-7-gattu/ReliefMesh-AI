@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { SqlDatabase } from '../db/database.js';
 import type {
   DispatchProposalRecord,
   IncidentRecord,
@@ -23,13 +23,13 @@ function parseJson<T>(raw: string | null, fallback: T): T {
   }
 }
 
-export function loadMeshContext(
-  db: DatabaseSync,
+export async function loadMeshContext(
+  db: SqlDatabase,
   simulationId: string,
   cycleId: string,
   nowMs = Date.now()
-): MeshContext {
-  const simExists = db
+): Promise<MeshContext> {
+  const simExists = await db
     .prepare('SELECT id FROM simulations WHERE id = ?')
     .get(simulationId) as { id: string } | undefined;
 
@@ -37,7 +37,7 @@ export function loadMeshContext(
     throw new Error(`Simulation "${simulationId}" not found.`);
   }
 
-  const sectorRows = db
+  const sectorRows = await db
     .prepare('SELECT * FROM sectors WHERE simulation_id = ? ORDER BY code ASC')
     .all(simulationId) as Array<Record<string, unknown>>;
 
@@ -56,7 +56,7 @@ export function loadMeshContext(
     isSimulated: Number(r.is_simulated) === 1,
   }));
 
-  const incidentRows = db
+  const incidentRows = await db
     .prepare('SELECT * FROM incidents WHERE simulation_id = ? ORDER BY created_at ASC')
     .all(simulationId) as Array<Record<string, unknown>>;
 
@@ -84,7 +84,7 @@ export function loadMeshContext(
     resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
   }));
 
-  const roadRows = db
+  const roadRows = await db
     .prepare('SELECT * FROM road_segments WHERE simulation_id = ? ORDER BY id ASC')
     .all(simulationId) as Array<Record<string, unknown>>;
 
@@ -103,7 +103,7 @@ export function loadMeshContext(
     updatedAt: String(r.updated_at),
   }));
 
-  const vehicleRows = db
+  const vehicleRows = await db
     .prepare('SELECT * FROM vehicles WHERE simulation_id = ? ORDER BY callsign ASC')
     .all(simulationId) as Array<Record<string, unknown>>;
 
@@ -124,7 +124,7 @@ export function loadMeshContext(
     updatedAt: String(r.updated_at),
   }));
 
-  const shelterRows = db
+  const shelterRows = await db
     .prepare('SELECT * FROM shelters WHERE simulation_id = ? ORDER BY id ASC')
     .all(simulationId) as Array<Record<string, unknown>>;
 
@@ -145,7 +145,7 @@ export function loadMeshContext(
     updatedAt: String(r.updated_at),
   }));
 
-  const depotRows = db
+  const depotRows = await db
     .prepare('SELECT * FROM supply_depots WHERE simulation_id = ? ORDER BY id ASC')
     .all(simulationId) as Array<Record<string, unknown>>;
 
@@ -161,7 +161,7 @@ export function loadMeshContext(
     updatedAt: String(r.updated_at),
   }));
 
-  const weatherRows = db
+  const weatherRows = await db
     .prepare('SELECT * FROM weather_snapshots WHERE simulation_id = ? ORDER BY sector_id ASC')
     .all(simulationId) as Array<Record<string, unknown>>;
 
@@ -179,7 +179,7 @@ export function loadMeshContext(
     recordedAt: String(r.recorded_at),
   }));
 
-  const proposalRows = db
+  const proposalRows = await db
     .prepare('SELECT * FROM dispatch_proposals WHERE simulation_id = ? ORDER BY created_at DESC')
     .all(simulationId) as Array<Record<string, unknown>>;
 
@@ -217,7 +217,7 @@ export function loadMeshContext(
     createdAt: String(r.created_at),
   }));
 
-  const activeDispatchRows = db
+  const activeDispatchRows = await db
     .prepare(
       "SELECT incident_id FROM dispatches WHERE simulation_id = ? AND status IN ('en_route', 'arrived')"
     )

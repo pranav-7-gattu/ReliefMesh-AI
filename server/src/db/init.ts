@@ -1,10 +1,10 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { SqlDatabase } from './database.js';
 import { getPragmaStatus, openDatabase } from './connection.js';
 import { runMigrations } from './migrate.js';
 import { seedDatabaseIfEmpty } from './seed.js';
 
 export interface DatabaseContext {
-  db: DatabaseSync;
+  db: SqlDatabase;
   walMode: boolean;
   foreignKeys: boolean;
   migrationsApplied: number;
@@ -12,18 +12,22 @@ export interface DatabaseContext {
   defaultSimulationId: string;
 }
 
-export function initializeDatabase(dbPath?: string): DatabaseContext {
+export async function initializeDatabase(dbPath?: string): Promise<DatabaseContext> {
   const db = openDatabase(dbPath);
-  const pragmas = getPragmaStatus(db);
-  const migrationResult = runMigrations(db);
-  const seedResult = seedDatabaseIfEmpty(db);
-
-  return {
-    db,
-    walMode: pragmas.walMode,
-    foreignKeys: pragmas.foreignKeys,
-    migrationsApplied: migrationResult.totalApplied,
-    seeded: seedResult.seeded,
-    defaultSimulationId: seedResult.simulationId,
-  };
+  try {
+    const pragmas = await getPragmaStatus(db);
+    const migrationResult = await runMigrations(db);
+    const seedResult = await seedDatabaseIfEmpty(db);
+    return {
+      db,
+      walMode: pragmas.walMode,
+      foreignKeys: pragmas.foreignKeys,
+      migrationsApplied: migrationResult.totalApplied,
+      seeded: seedResult.seeded,
+      defaultSimulationId: seedResult.simulationId,
+    };
+  } catch (error) {
+    await db.close();
+    throw error;
+  }
 }

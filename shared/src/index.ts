@@ -342,7 +342,7 @@ export interface EventLogRecord {
 }
 
 export interface ComparisonMetricSet {
-  avgResponseTimeMin: number;
+  avgResponseTimeMin: number | null;
   incidentsResolved: number;
   pendingIncidents: number;
   populationServed: number;
@@ -352,7 +352,7 @@ export interface ComparisonMetricSet {
   resourceUtilizationPct: number;
   shelterOccupancyPct: number;
   incidentCoveragePct: number;
-  avgRouteRisk: number;
+  avgRouteRisk: number | null;
 }
 
 export interface AnalyticsComparisonResponse {
@@ -362,7 +362,7 @@ export interface AnalyticsComparisonResponse {
   beforeBaseline: ComparisonMetricSet;
   afterCurrent: ComparisonMetricSet;
   deltas: {
-    avgResponseTimeMin: number;
+    avgResponseTimeMin: number | null;
     incidentsResolved: number;
     pendingIncidents: number;
     populationServed: number;
@@ -372,7 +372,7 @@ export interface AnalyticsComparisonResponse {
     resourceUtilizationPct: number;
     shelterOccupancyPct: number;
     incidentCoveragePct: number;
-    avgRouteRisk: number;
+    avgRouteRisk: number | null;
   };
   metricExplanations: Record<keyof ComparisonMetricSet, string>;
 }
@@ -434,7 +434,7 @@ export interface HealthResponse {
   service: string;
   runtime: string;
   database: {
-    engine: 'node:sqlite';
+    engine: 'node:sqlite' | 'postgres';
     walMode: boolean;
     foreignKeys: boolean;
     migrationsApplied: number;
