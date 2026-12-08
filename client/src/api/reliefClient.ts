@@ -14,6 +14,7 @@ import type {
   ShelterStatus,
   SimulationRecord,
 } from '@reliefmesh/shared';
+import { buildApiUrl } from './apiUrl';
 
 export class ApiError extends Error {
   constructor(
@@ -28,7 +29,7 @@ export class ApiError extends Error {
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(buildApiUrl(url), {
     ...init,
     headers: {
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),

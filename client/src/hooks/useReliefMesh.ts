@@ -9,6 +9,7 @@ import type {
   SimulationRecord,
   StreamEventType,
 } from '@reliefmesh/shared';
+import { buildApiUrl } from '../api/apiUrl';
 import { ApiError, reliefClient } from '../api/reliefClient';
 
 export type SseStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
@@ -162,7 +163,7 @@ export function useReliefMesh() {
     const connect = () => {
       if (closed) return;
       setSseStatus(attempt === 0 ? 'connecting' : 'reconnecting');
-      source = new EventSource(`/api/stream?simulationId=${encodeURIComponent(activeSimulationId)}`);
+      source = new EventSource(buildApiUrl(`/api/stream?simulationId=${encodeURIComponent(activeSimulationId)}`));
 
       source.onopen = () => {
         attempt = 0;

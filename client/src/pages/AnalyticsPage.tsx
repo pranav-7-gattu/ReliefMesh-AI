@@ -36,8 +36,8 @@ export function AnalyticsPage({ analytics }: AnalyticsPageProps) {
     { label: 'Incident Coverage %', before: beforeBaseline.incidentCoveragePct, after: afterCurrent.incidentCoveragePct, max: 100 },
     { label: 'Resource Utilisation %', before: beforeBaseline.resourceUtilizationPct, after: afterCurrent.resourceUtilizationPct, max: 100 },
     { label: 'Shelter Occupancy %', before: beforeBaseline.shelterOccupancyPct, after: afterCurrent.shelterOccupancyPct, max: 100 },
-    { label: 'Avg ETA (min)', before: beforeBaseline.avgResponseTimeMin, after: afterCurrent.avgResponseTimeMin, max: Math.max(35, beforeBaseline.avgResponseTimeMin, afterCurrent.avgResponseTimeMin) },
-    { label: 'Avg Route Risk (x100)', before: Math.round(beforeBaseline.avgRouteRisk * 100), after: Math.round(afterCurrent.avgRouteRisk * 100), max: 100 },
+    { label: 'Avg ETA (min)', before: beforeBaseline.avgResponseTimeMin, after: afterCurrent.avgResponseTimeMin, max: Math.max(35, beforeBaseline.avgResponseTimeMin ?? 0, afterCurrent.avgResponseTimeMin ?? 0) },
+    { label: 'Avg Route Risk (x100)', before: Math.round((beforeBaseline.avgRouteRisk ?? 0) * 100), after: Math.round((afterCurrent.avgRouteRisk ?? 0) * 100), max: 100 },
   ];
 
   return (
@@ -67,8 +67,8 @@ export function AnalyticsPage({ analytics }: AnalyticsPageProps) {
         <svg viewBox="0 0 720 220" style={{ width: '100%', height: 'auto' }} role="img" aria-label="Before and after coordination comparison bar chart">
           {chartBars.map((item, idx) => {
             const yBase = 24 + idx * 38;
-            const beforeW = Math.max(2, (item.before / item.max) * 380);
-            const afterW = Math.max(2, (item.after / item.max) * 380);
+            const beforeW = Math.max(2, ((item.before ?? 0) / item.max) * 380);
+            const afterW = Math.max(2, ((item.after ?? 0) / item.max) * 380);
             return (
               <g key={item.label}>
                 <text x="8" y={yBase + 14} fill="#cbd5e1" fontSize="11" fontWeight="600">
@@ -76,11 +76,11 @@ export function AnalyticsPage({ analytics }: AnalyticsPageProps) {
                 </text>
                 <rect x="190" y={yBase} width={beforeW} height="10" rx="3" fill="#fbbf24" opacity="0.85" />
                 <text x={196 + beforeW} y={yBase + 9} fill="#fbbf24" fontSize="10">
-                  {item.before}
+                  {item.before ?? 'n/a'}
                 </text>
                 <rect x="190" y={yBase + 13} width={afterW} height="10" rx="3" fill="#38bdf8" />
                 <text x={196 + afterW} y={yBase + 22} fill="#38bdf8" fontSize="10">
-                  {item.after}
+                  {item.after ?? 'n/a'}
                 </text>
               </g>
             );
@@ -112,7 +112,7 @@ export function AnalyticsPage({ analytics }: AnalyticsPageProps) {
                 const delta = deltas[row.key];
                 const suffix = row.unit ? ` ${row.unit}` : '';
                 const favorable =
-                  delta === 0
+                  delta === null || delta === 0
                     ? 'var(--text-secondary)'
                     : row.lowerIsBetter
                       ? delta < 0
@@ -128,7 +128,7 @@ export function AnalyticsPage({ analytics }: AnalyticsPageProps) {
                     <td>{beforeVal}{suffix}</td>
                     <td><strong>{afterVal}{suffix}</strong></td>
                     <td style={{ color: favorable, fontWeight: 700 }}>
-                      {delta > 0 ? `+${delta}` : delta}{suffix}
+                      {delta === null ? 'n/a' : delta > 0 ? `+${delta}` : delta}{delta === null ? '' : suffix}
                     </td>
                     <td style={{ color: 'var(--text-secondary)', fontSize: '0.78rem' }}>
                       {metricExplanations[row.key]}

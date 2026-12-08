@@ -8,7 +8,7 @@
     "build": "tsc -p tsconfig.json && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --import tsx --test src/__tests__/pages.test.tsx"
+    "test": "node --import tsx --test src/__tests__/pages.test.tsx src/api/apiUrl.test.ts"
   },
   "dependencies": {
     "@reliefmesh/shared": "*",
