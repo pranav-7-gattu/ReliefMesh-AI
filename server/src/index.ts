@@ -11,7 +11,7 @@ const port = Number(process.env.PORT ?? 4000);
 const clientOrigin = process.env.CLIENT_ORIGIN ?? 'http://localhost:5173';
 
 const dbContext = initializeDatabase();
-const app = createApp(dbContext, clientOrigin);
+const { app, engine, sseHub } = createApp(dbContext, clientOrigin);
 
 const server = app.listen(port, () => {
   console.log(
@@ -21,6 +21,8 @@ const server = app.listen(port, () => {
 
 function shutdown(signal: string) {
   console.log(`[ReliefMesh Server] Received ${signal}, shutting down cleanly...`);
+  engine.stopAll();
+  sseHub.closeAll();
   server.close(() => {
     dbContext.db.close();
     process.exit(0);

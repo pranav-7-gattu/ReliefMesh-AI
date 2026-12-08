@@ -104,6 +104,27 @@ export function approveDispatchProposal(
       }
     }
 
+    if (shelterId) {
+      const shelter = db
+        .prepare('SELECT id, name, status, capacity_total, occupancy_current FROM shelters WHERE id = ?')
+        .get(shelterId) as
+        | { id: string; name: string; status: string; capacity_total: number; occupancy_current: number }
+        | undefined;
+
+      if (
+        !shelter ||
+        shelter.status === 'full' ||
+        shelter.status === 'offline' ||
+        shelter.occupancy_current >= shelter.capacity_total
+      ) {
+        db.prepare("UPDATE dispatch_proposals SET status = 'expired' WHERE id = ?").run(proposalId);
+        throw new ApprovalGateError(
+          'RESOURCE_UNAVAILABLE',
+          `Shelter "${shelter?.name ?? shelterId}" is full or offline; proposal expired.`
+        );
+      }
+    }
+
     if (proposal.supply_allocation_json) {
       const alloc = JSON.parse(String(proposal.supply_allocation_json)) as SupplyAllocation;
       const depot = db

@@ -301,6 +301,134 @@ export interface PipelineRunResult {
   isSimulated: true;
 }
 
+export interface SimulationRecord {
+  id: string;
+  name: string;
+  scenarioType: ScenarioType;
+  status: SimulationStatus;
+  tickCount: number;
+  speedMultiplier: 1 | 2 | 5;
+  simulatedTimeIso: string;
+  baselineCapturedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DispatchRecord {
+  id: string;
+  simulationId: string;
+  proposalId: string | null;
+  incidentId: string;
+  vehicleId: string;
+  shelterId: string | null;
+  route: RoutePath;
+  etaMin: number;
+  routeRiskScore: number;
+  status: DispatchStatus;
+  approvedBy: string;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface EventLogRecord {
+  id: string;
+  simulationId: string;
+  level: 'info' | 'warn' | 'critical';
+  category: string;
+  message: string;
+  metadataJson: Record<string, unknown>;
+  isSimulated: boolean;
+  createdAt: string;
+}
+
+export interface ComparisonMetricSet {
+  avgResponseTimeMin: number;
+  incidentsResolved: number;
+  pendingIncidents: number;
+  populationServed: number;
+  vulnerablePopulationServed: number;
+  successfulDeliveries: number;
+  failedOrDelayedDeliveries: number;
+  resourceUtilizationPct: number;
+  shelterOccupancyPct: number;
+  incidentCoveragePct: number;
+  avgRouteRisk: number;
+}
+
+export interface AnalyticsComparisonResponse {
+  simulationId: string;
+  tickCount: number;
+  isSimulated: true;
+  beforeBaseline: ComparisonMetricSet;
+  afterCurrent: ComparisonMetricSet;
+  deltas: {
+    avgResponseTimeMin: number;
+    incidentsResolved: number;
+    pendingIncidents: number;
+    populationServed: number;
+    vulnerablePopulationServed: number;
+    successfulDeliveries: number;
+    failedOrDelayedDeliveries: number;
+    resourceUtilizationPct: number;
+    shelterOccupancyPct: number;
+    incidentCoveragePct: number;
+    avgRouteRisk: number;
+  };
+  metricExplanations: Record<keyof ComparisonMetricSet, string>;
+}
+
+export interface DashboardKPIs {
+  totalIncidents: number;
+  openIncidents: number;
+  criticalP1Count: number;
+  resolvedIncidents: number;
+  pendingProposalsCount: number;
+  activeDispatchesCount: number;
+  availableVehiclesCount: number;
+  totalVehiclesCount: number;
+  blockedRoadsCount: number;
+  avgEtaMin: number;
+  shelterOccupancyPct: number;
+  totalSupplyUnits: number;
+}
+
+export interface DashboardSnapshotResponse {
+  simulation: SimulationRecord;
+  kpis: DashboardKPIs;
+  sectors: SectorRecord[];
+  incidents: IncidentRecord[];
+  roads: RoadSegmentRecord[];
+  vehicles: VehicleRecord[];
+  shelters: ShelterRecord[];
+  depots: SupplyDepotRecord[];
+  weather: WeatherSnapshotRecord[];
+  proposals: DispatchProposalRecord[];
+  dispatches: DispatchRecord[];
+  latestActionPlan: ActionPlanRecord | null;
+  recentDecisions: AgentDecisionRecord[];
+  recentEvents: EventLogRecord[];
+  isSimulated: true;
+}
+
+export type StreamEventType =
+  | 'connected'
+  | 'simulation_tick'
+  | 'simulation_status'
+  | 'incident_created'
+  | 'incident_updated'
+  | 'hazard_changed'
+  | 'road_changed'
+  | 'weather_changed'
+  | 'vehicle_moved'
+  | 'proposals_created'
+  | 'proposal_approved'
+  | 'proposal_rejected'
+  | 'dispatch_created'
+  | 'dispatch_completed'
+  | 'shelter_updated'
+  | 'supply_allocated'
+  | 'agent_decisions';
+
 export interface HealthResponse {
   status: 'ok';
   service: string;
