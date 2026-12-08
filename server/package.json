@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.json && node --test dist/agents/__tests__/pipeline.test.js",
     "db:init": "tsx src/db/cli.ts init",
     "db:verify": "tsx src/db/cli.ts verify"
   },

@@ -18,7 +18,9 @@ export function runMigrations(db: DatabaseSync): MigrationResult {
     );
   `);
 
-  const migrationsDir = path.join(__dirname, 'migrations');
+  const localDir = path.join(__dirname, 'migrations');
+  const srcFallbackDir = path.resolve(__dirname, '../../src/db/migrations');
+  const migrationsDir = fs.existsSync(localDir) ? localDir : srcFallbackDir;
   const files = fs
     .readdirSync(migrationsDir)
     .filter((file) => file.endsWith('.sql'))
