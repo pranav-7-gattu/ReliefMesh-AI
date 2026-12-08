@@ -234,8 +234,8 @@ export function createApiRouter(
           const incId = `inc-stress-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
           const cat = categories[i % categories.length]!;
           const sev = severities[i % severities.length]!;
-          const posX = 180 + sec.grid_y * 170;
-          const posY = 110 + sec.grid_x * 150;
+          const posX = 185 + sec.grid_x * 340;
+          const posY = 100 + sec.grid_y * 165;
 
           db.prepare(`
             INSERT INTO incidents (
@@ -354,8 +354,8 @@ export function createApiRouter(
 
       const incidentId = `inc-${Date.now().toString(36)}-${randomUUID().slice(0, 5)}`;
       const nowIso = new Date().toISOString();
-      const posX = 185 + sector.grid_y * 175;
-      const posY = 105 + sector.grid_x * 155;
+      const posX = 185 + sector.grid_x * 340;
+      const posY = 100 + sector.grid_y * 165;
 
       db.prepare(`
         INSERT INTO incidents (
