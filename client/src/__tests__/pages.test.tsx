@@ -23,6 +23,8 @@ import { InventorySheltersPage } from '../pages/InventorySheltersPage';
 import { AgentControlRoomPage } from '../pages/AgentControlRoomPage';
 import { AnalyticsPage } from '../pages/AnalyticsPage';
 import { SimulatorPage } from '../pages/SimulatorPage';
+import { MapInspector } from '../components/map/MapInspector';
+import { buildSelectableRoutes, resolveMarkerCollisions } from '../components/map/mapGeometry';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -597,5 +599,40 @@ describe('Phase 4: Frontend Pages, SVG Tactical Map, Navigation & Responsive CSS
     const css = fs.readFileSync(path.resolve(__dirname, '../styles.css'), 'utf8');
     assert.match(css, /@media \(max-width: 1100px\)/);
     assert.match(css, /@media \(max-width: 820px\)/);
+  });
+
+  it('7. Stage 2 Tactical Map resolves marker collisions, builds selectable routes, and renders Route Inspector cleanly', () => {
+    const overlapping = resolveMarkerCollisions([
+      { id: 'a', item: 'A', x: 200, y: 200 },
+      { id: 'b', item: 'B', x: 200, y: 200 },
+    ]);
+    assert.equal(overlapping[0]!.wasOffset, false);
+    assert.equal(overlapping[1]!.wasOffset, true);
+    assert.ok(
+      Math.hypot(overlapping[1]!.x - overlapping[0]!.x, overlapping[1]!.y - overlapping[0]!.y) >= 28
+    );
+
+    const routes = buildSelectableRoutes({
+      dispatches: MOCK_DASHBOARD.dispatches,
+      proposals: MOCK_DASHBOARD.proposals,
+      incidents: MOCK_DASHBOARD.incidents,
+      vehicles: MOCK_DASHBOARD.vehicles,
+    });
+    assert.ok(routes.length >= 2);
+    const proposed = routes.find((r) => r.variant === 'proposed')!;
+    assert.ok(proposed);
+
+    const inspectorHtml = renderToStaticMarkup(
+      <MapInspector
+        dashboard={MOCK_DASHBOARD}
+        selection={{ kind: 'route', item: proposed }}
+        routes={routes}
+        onSelectRoute={noop}
+        onClose={noop}
+      />
+    );
+    assert.match(inspectorHtml, /Routing Agent Explanation/);
+    assert.match(inspectorHtml, /Excluded blocked Harbor Causeway/);
+    assert.match(inspectorHtml, /Not modeled/);
   });
 });
