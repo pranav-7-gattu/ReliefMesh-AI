@@ -64,7 +64,7 @@ export function TopCommandBar({
             <div className="sim-clock" title="Simulated scenario clock and tick counter">
               <GenericStatusBadge value={activeSimulation.status} />
               <span>Tick #{activeSimulation.tickCount}</span>
-              <span style={{ color: 'var(--cyan)' }}>{simTime}</span>
+              <span className="sim-clock-time">{simTime}</span>
             </div>
 
             {isRunning ? (

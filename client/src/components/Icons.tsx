@@ -2,13 +2,13 @@ import type { VehicleType } from '@reliefmesh/shared';
 
 export function BrandLogo() {
   return (
-    <svg width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
-      <rect x="2" y="2" width="24" height="24" rx="6" fill="#0f1724" stroke="#38bdf8" strokeWidth="1.6" />
-      <path d="M14 7v14M7 14h14" stroke="#34d399" strokeWidth="2" strokeLinecap="round" />
-      <circle cx="8.5" cy="8.5" r="1.5" fill="#38bdf8" />
-      <circle cx="19.5" cy="8.5" r="1.5" fill="#38bdf8" />
-      <circle cx="8.5" cy="19.5" r="1.5" fill="#38bdf8" />
-      <circle cx="19.5" cy="19.5" r="1.5" fill="#38bdf8" />
+    <svg width="30" height="30" viewBox="0 0 30 30" fill="none" aria-hidden="true">
+      <rect x="1.5" y="1.5" width="27" height="27" rx="6.5" fill="#1a73e8" />
+      <path d="M15 7.5v15M7.5 15h15" stroke="#ffffff" strokeWidth="2.3" strokeLinecap="round" />
+      <circle cx="8" cy="8" r="1.6" fill="#bfdbfe" />
+      <circle cx="22" cy="8" r="1.6" fill="#bfdbfe" />
+      <circle cx="8" cy="22" r="1.6" fill="#bfdbfe" />
+      <circle cx="22" cy="22" r="1.6" fill="#bfdbfe" />
     </svg>
   );
 }
@@ -47,6 +47,66 @@ export function VehicleSymbolSvg({
       )}
     </g>
   );
+}
+
+export function KpiIcon({ kind }: {
+  kind: 'incidents' | 'critical' | 'vehicles' | 'dispatches' | 'approvals' | 'population' | 'shelter';
+}) {
+  const s = 'currentColor';
+  switch (kind) {
+    case 'incidents':
+      return (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M8 2L1.5 13.5h13L8 2z" stroke={s} strokeWidth="1.5" strokeLinejoin="round" />
+          <path d="M8 6.5v3M8 11.4v.4" stroke={s} strokeWidth="1.6" strokeLinecap="round" />
+        </svg>
+      );
+    case 'critical':
+      return (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="6" stroke={s} strokeWidth="1.5" />
+          <path d="M8 5v3.8M8 11v.4" stroke={s} strokeWidth="1.7" strokeLinecap="round" />
+        </svg>
+      );
+    case 'vehicles':
+      return (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="1.5" y="4" width="9" height="7" rx="1" stroke={s} strokeWidth="1.5" />
+          <path d="M10.5 6h2.5l1.5 2v3h-4" stroke={s} strokeWidth="1.5" strokeLinejoin="round" />
+          <circle cx="4.5" cy="12.2" r="1.2" stroke={s} strokeWidth="1.3" />
+          <circle cx="12" cy="12.2" r="1.2" stroke={s} strokeWidth="1.3" />
+        </svg>
+      );
+    case 'dispatches':
+      return (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M2.5 12.5L13.5 8 2.5 3.5l2 4.5-2 4.5z" stroke={s} strokeWidth="1.4" strokeLinejoin="round" />
+        </svg>
+      );
+    case 'approvals':
+      return (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M8 1.8l5 2v4c0 3.2-2.1 5.4-5 6.4-2.9-1-5-3.2-5-6.4v-4l5-2z" stroke={s} strokeWidth="1.4" />
+          <path d="M5.7 8.1l1.6 1.6 3-3.2" stroke={s} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case 'population':
+      return (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="6" cy="5.5" r="2.2" stroke={s} strokeWidth="1.4" />
+          <path d="M2.2 13c.4-2 2-3.2 3.8-3.2s3.4 1.2 3.8 3.2" stroke={s} strokeWidth="1.4" strokeLinecap="round" />
+          <circle cx="11.4" cy="6.2" r="1.6" stroke={s} strokeWidth="1.3" />
+          <path d="M11.4 9.8c1.4 0 2.6.9 2.9 2.5" stroke={s} strokeWidth="1.3" strokeLinecap="round" />
+        </svg>
+      );
+    default:
+      return (
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M2 7.5L8 2.5l6 5v6H2v-6z" stroke={s} strokeWidth="1.5" strokeLinejoin="round" />
+          <path d="M8 6.5v4M6 8.5h4" stroke={s} strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+      );
+  }
 }
 
 export function NavIcon({ name }: { name: string }) {
